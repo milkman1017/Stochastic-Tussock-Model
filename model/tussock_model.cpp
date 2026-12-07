@@ -207,8 +207,8 @@ struct ModelParams {
     //
     // Crowding effects are also additive on the logit scale. With the default
     // linear crowding form, k_crowd >= 0 and each additional living neighbor
-    // contributes -k_crowd to the linear predictor. Equivalently, each
-    // additional neighbor multiplies the odds by exp(-k_crowd).
+    // contributes -k_crowd to the linear predictor relative to a reference
+    // density. Each additional neighbor multiplies odds by exp(-k_crowd).
     double beta_survival = 0.0;
     double h_survival = 5.0;
     double beta_reproduction = 0.0;
@@ -608,8 +608,9 @@ static inline double radial_logit_effect(const std::string& form,
 // -------------------------------------------------------------------------
 // H3 crowding functional forms
 // -------------------------------------------------------------------------
-// All crowding effects are additive penalties on the IPM logit scale and use
-// the raw number of living neighbors inside crowding_radius_cm.
+// Raw crowding effects are additive penalties on the IPM logit scale.
+// The centered wrapper subtracts the raw effect at reference crowding.
+// Both use the number of living neighbors inside crowding_radius_cm.
 //
 // linear:    -k * N
 // quadratic: -k * N^2
@@ -639,7 +640,7 @@ static inline bool is_valid_crowding_form(const std::string& form) {
 
 static inline double raw_crowding_logit_effect(
     const std::string& form,
-    int nnbr,
+    double nnbr,
     double k_crowd,
     double threshold,
     double half_saturation,
@@ -680,16 +681,11 @@ static inline double raw_crowding_logit_effect(
     return 0.0;
 }
 
-// Reference crowding derived from Curasi et al.'s
-// ideal tiller packing density and living tiller fraction.
-// Reference: 11 living neighbors within a 2 cm radius.
-
+// Reference density estimated from Curasi et al.'s ideal packing model
+// and living tiller fraction: 11 living neighbors within a 2 cm radius.
+// Scale with neighborhood area, not radius.
 static inline double reference_crowding(double radius_cm) {
-    constexpr double REF_NEIGHBORS = 11.0;
-    constexpr double REF_RADIUS_CM = 2.0;
-
-    return REF_NEIGHBORS *
-           std::pow(radius_cm / REF_RADIUS_CM, 2.0);
+    return 11.0 * std::pow(radius_cm / 2.0, 2.0);
 }
 
 static inline double crowding_logit_effect(
@@ -698,22 +694,14 @@ static inline double crowding_logit_effect(
     double k_crowd,
     double threshold,
     double half_saturation,
-    double hill_exponent
+    double hill_exponent,
+    double radius_cm
 ) {
     return raw_crowding_logit_effect(
-        form,
-        nnbr,
-        k_crowd,
-        threshold,
-        half_saturation,
-        hill_exponent
+        form, nnbr, k_crowd, threshold, half_saturation, hill_exponent
     ) - raw_crowding_logit_effect(
-        form,
-        REFERENCE_CROWDING,
-        k_crowd,
-        threshold,
-        half_saturation,
-        hill_exponent
+        form, reference_crowding(radius_cm), k_crowd,
+        threshold, half_saturation, hill_exponent
     );
 }
 
@@ -722,7 +710,8 @@ static inline double survival_probability(const Tiller& t,
                                            const std::string& radial_form,
                                            bool use_crowding,
                                            const std::string& crowding_form,
-                                           int local_crowding) {
+                                           int local_crowding,
+                                           double radius_cm) {
     double eta =
         survival_ipm_logit(t)
         + radial_logit_effect(
@@ -738,7 +727,8 @@ static inline double survival_probability(const Tiller& t,
             p.k_crowd_survival,
             p.crowd_threshold_survival,
             p.crowd_half_survival,
-            p.crowd_hill_survival
+            p.crowd_hill_survival,
+            radius_cm
         );
     }
     return clamp01(logistic(eta));
@@ -749,7 +739,8 @@ static inline double reproduction_probability(const Tiller& t,
                                                const std::string& radial_form,
                                                bool use_crowding,
                                                const std::string& crowding_form,
-                                               int local_crowding) {
+                                               int local_crowding,
+                                               double radius_cm) {
     double eta =
         reproduction_ipm_logit(t)
         + radial_logit_effect(
@@ -765,7 +756,8 @@ static inline double reproduction_probability(const Tiller& t,
             p.k_crowd_reproduction,
             p.crowd_threshold_reproduction,
             p.crowd_half_reproduction,
-            p.crowd_hill_reproduction
+            p.crowd_hill_reproduction,
+            radius_cm
         );
     }
     return clamp01(logistic(eta));
@@ -1032,7 +1024,8 @@ void simulate(const int max_sim_time,
                     cfg.spatial_survival_form,
                     cfg.use_crowding_survival,
                     cfg.crowding_survival_form,
-                    local_crowding
+                    local_crowding,
+                    cfg.crowding_radius_cm
                 );
                 if (dis(gen) < p_survive) {
                     tiller.accumulateDeadLeafArea(
@@ -1080,7 +1073,8 @@ void simulate(const int max_sim_time,
                             cfg.spatial_reproduction_form,
                             cfg.use_crowding_reproduction,
                             cfg.crowding_reproduction_form,
-                            local_crowding
+                            local_crowding,
+                            cfg.crowding_radius_cm
                         );
                         repro_probability_sum += p_repro;
                         repro_probability_n++;
