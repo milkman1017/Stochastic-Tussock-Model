@@ -1,7 +1,5 @@
 *.o
 tussock_model
-*.csv
-*.gif
 *.png
 *.log
 *.out
@@ -14,4 +12,7 @@ tussock_model
 *.txt
 *.status
 
-h*/*
+h[0-9]/
+
+h*_analysis/yearly_summary_by_parameter_set.csv
+h*_analysis/yearly_simulation_summaries_compiled.csv
