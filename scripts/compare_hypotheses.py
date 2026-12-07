@@ -137,7 +137,9 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Compare hypothesis/question outputs from one h-dir. Expected layout: "
-            "<h_dir>/<question>/resampled_fits/<ecotype>/set_001/"
+            "<h_dir>/<question>/resampled_fits[_N]/<ecotype>/set_001/. "
+            "All matching resampled_fits, resampled_fits_1, resampled_fits_2, ... "
+            "directories are pooled into the same logical question/ecotype/set grouping."
         )
     )
     parser.add_argument("--h-dir", required=True, help="Top hypothesis directory.")
@@ -483,6 +485,21 @@ def is_set_dir_name(name: str) -> bool:
     return re.fullmatch(r"set_\d+", str(name)) is not None
 
 
+def is_resampled_dir_name(name: str) -> bool:
+    """Match resampled_fits plus optionally numbered batches such as resampled_fits_2."""
+    return re.fullmatch(r"resampled_fits(?:_\d+)?", str(name)) is not None
+
+
+def resampled_dir_sort_key(path: Path) -> tuple[int, int, str]:
+    """Sort base resampled_fits first, then numbered batches numerically."""
+    if path.name == "resampled_fits":
+        return (0, 0, path.name)
+    match = re.fullmatch(r"resampled_fits_(\d+)", path.name)
+    if match:
+        return (1, int(match.group(1)), path.name)
+    return (2, 0, path.name)
+
+
 def infer_set_id(path: Path) -> str:
     for part in path.parts:
         if is_set_dir_name(part):
@@ -659,21 +676,65 @@ def metadata_from_result_file(h_dir: Path, result_file: Path) -> dict[str, str]:
     parts = relative.parts
     question = parts[0] if parts else ""
     ecotype = ""
-    if "resampled_fits" in parts:
-        index = parts.index("resampled_fits")
-        if index + 1 < len(parts):
-            ecotype = parts[index + 1]
+    resample_batch = ""
+
+    for index, part in enumerate(parts):
+        if is_resampled_dir_name(part):
+            resample_batch = part
+            if index + 1 < len(parts):
+                ecotype = parts[index + 1]
+            break
+
     set_id = infer_set_id(result_file)
+
+    # Logical set key deliberately excludes resample_batch. Thus, for example,
+    #   G_E_G/resampled_fits/ALL/set_001
+    #   G_E_G/resampled_fits_1/ALL/set_001
+    #   G_E_G/resampled_fits_2/ALL/set_001
+    # are pooled as one logical parameter set: G_E_G|ALL|set_001.
     set_key = f"{question}|{ecotype}|{set_id}"
+
+    # Physical set key retains the batch for provenance and for constructing
+    # simulation IDs that remain unique when sim_id numbering restarts by batch.
+    physical_set_key = f"{question}|{resample_batch}|{ecotype}|{set_id}"
+
     return {
         "h_dir": h_dir.name,
         "question": question,
         "ecotype": ecotype,
         "set_id": set_id,
         "set_key": set_key,
+        "resample_batch": resample_batch,
+        "physical_set_key": physical_set_key,
         "set_dir": str(result_file.parent),
         "final_population_result_file": str(result_file),
     }
+
+
+def add_unique_sim_key(
+    frame: pd.DataFrame,
+    source_column: str,
+) -> pd.DataFrame:
+    """Add a simulation key that stays unique across resampled_fits* batches."""
+    output = frame.copy()
+    physical = output["physical_set_key"].astype(str)
+    sim_values = numeric(output["sim_id"])
+
+    sim_text = pd.Series("", index=output.index, dtype=object)
+    finite = np.isfinite(sim_values)
+    if finite.any():
+        sim_text.loc[finite] = sim_values.loc[finite].map(
+            lambda value: str(int(value)) if float(value).is_integer() else f"{float(value):.12g}"
+        )
+
+    if source_column in output.columns:
+        fallback = output[source_column].astype(str)
+    else:
+        fallback = pd.Series(output.index.astype(str), index=output.index)
+
+    sim_text.loc[~finite] = "file:" + fallback.loc[~finite]
+    output["sim_key"] = physical + "|sim:" + sim_text.astype(str)
+    return output
 
 
 # ---------------------------------------------------------------------------
@@ -686,28 +747,46 @@ def find_final_population_files(
     ecotype: str,
     include_nonstandard_files: bool,
 ) -> list[Path]:
+    """Discover optimizer/result files across every resampled_fits* batch.
+
+    Supported batch directories are exactly:
+      resampled_fits
+      resampled_fits_1
+      resampled_fits_2
+      ...
+
+    The suffix is retained as provenance metadata but is intentionally excluded
+    from the logical set key used for final simulation aggregation.
+    """
     files: list[Path] = []
     for question_dir in sorted(path for path in h_dir.iterdir() if path.is_dir()):
-        resampled_dir = question_dir / "resampled_fits"
-        if not resampled_dir.is_dir():
-            continue
-        ecotype_dirs = [resampled_dir / ecotype] if ecotype else sorted(
-            path for path in resampled_dir.iterdir() if path.is_dir()
+        resampled_dirs = sorted(
+            (
+                path
+                for path in question_dir.iterdir()
+                if path.is_dir() and is_resampled_dir_name(path.name)
+            ),
+            key=resampled_dir_sort_key,
         )
-        for ecotype_dir in ecotype_dirs:
-            if not ecotype_dir.is_dir():
-                continue
-            set_dirs = sorted(
-                path for path in ecotype_dir.iterdir()
-                if path.is_dir() and is_set_dir_name(path.name)
+
+        for resampled_dir in resampled_dirs:
+            ecotype_dirs = [resampled_dir / ecotype] if ecotype else sorted(
+                path for path in resampled_dir.iterdir() if path.is_dir()
             )
-            for set_dir in set_dirs:
-                candidates = (
-                    sorted(set_dir.glob("final_population_results*.csv"))
-                    if include_nonstandard_files
-                    else [set_dir / "final_population_results.csv"]
+            for ecotype_dir in ecotype_dirs:
+                if not ecotype_dir.is_dir():
+                    continue
+                set_dirs = sorted(
+                    path for path in ecotype_dir.iterdir()
+                    if path.is_dir() and is_set_dir_name(path.name)
                 )
-                files.extend(path for path in candidates if path.exists())
+                for set_dir in set_dirs:
+                    candidates = (
+                        sorted(set_dir.glob("final_population_results*.csv"))
+                        if include_nonstandard_files
+                        else [set_dir / "final_population_results.csv"]
+                    )
+                    files.extend(path for path in candidates if path.exists())
     return files
 
 
@@ -758,8 +837,16 @@ def load_all_optimizer_history(
 def get_last_optimizer_rows(history: pd.DataFrame) -> pd.DataFrame:
     if history.empty:
         return pd.DataFrame()
+
+    # Optimizer histories are kept separately by physical resampling batch for
+    # provenance. Final stochastic simulations are pooled later by logical set_key.
+    grouping_column = (
+        "physical_set_key"
+        if "physical_set_key" in history.columns
+        else "set_key"
+    )
     rows: list[pd.Series] = []
-    for _, group in history.groupby("set_key", dropna=False):
+    for _, group in history.groupby(grouping_column, dropna=False):
         group = group[np.isfinite(numeric(group["iteration"]))].copy()
         if not group.empty:
             rows.append(group.sort_values("iteration").iloc[-1])
@@ -775,6 +862,16 @@ def summarize_optimizer_history(history: pd.DataFrame) -> pd.DataFrame:
             "question": str(question),
             "iteration": float(iteration),
             "n_sets": int(group["set_key"].nunique()),
+            "n_physical_sets": (
+                int(group["physical_set_key"].nunique())
+                if "physical_set_key" in group.columns
+                else int(group["set_key"].nunique())
+            ),
+            "n_resample_batches": (
+                int(group["resample_batch"].nunique())
+                if "resample_batch" in group.columns
+                else 1
+            ),
             "n_ecotypes": int(group["ecotype"].nunique()),
         }
         for metric in OPTIMIZER_HISTORY_METRICS:
@@ -834,6 +931,7 @@ def load_final_sim_summaries(h_dir: Path, result_file: Path) -> pd.DataFrame:
     frame = pd.concat(frames, ignore_index=True)
     for key, value in metadata.items():
         frame[key] = value
+    frame = add_unique_sim_key(frame, "summary_file")
 
     # Mutually exclusive final fate. Overflow takes precedence because an
     # overflow run normally terminates while still containing living tillers.
@@ -930,6 +1028,7 @@ def load_yearly_summaries(h_dir: Path, result_file: Path) -> pd.DataFrame:
     frame = pd.concat(frames, ignore_index=True)
     for key, value in metadata.items():
         frame[key] = value
+    frame = add_unique_sim_key(frame, "yearly_summary_file")
     return frame
 
 
@@ -958,7 +1057,7 @@ def summarize_yearly_by_set(yearly_sim: pd.DataFrame) -> pd.DataFrame:
     keys = ["question", "ecotype", "set_id", "set_key", "time_step"]
     for group_key, group in yearly_sim.groupby(keys, dropna=False):
         row: dict[str, float | int | str] = dict(zip(keys, group_key))
-        row["n_sims"] = int(group["sim_id"].nunique())
+        row["n_sims"] = int(group["sim_key"].nunique())
         for metric in YEARLY_METRICS:
             values = finite_array(group[metric])
             row[f"{metric}_mean"] = float(np.mean(values)) if values.size else np.nan
@@ -1347,10 +1446,11 @@ def build_set_metrics(
     if final_sim.empty:
         return pd.DataFrame()
 
-    file_by_set = {
-        metadata_from_result_file(h_dir, path)["set_key"]: path
-        for path in result_files
-    }
+    files_by_set: dict[str, list[Path]] = {}
+    for path in result_files:
+        metadata = metadata_from_result_file(h_dir, path)
+        files_by_set.setdefault(metadata["set_key"], []).append(path)
+
     final_groups = [
         (str(set_key), group)
         for set_key, group in final_sim.groupby("set_key", dropna=False, sort=False)
@@ -1364,16 +1464,23 @@ def build_set_metrics(
         else {}
     )
 
-    training_jobs: list[tuple[str, Path, str]] = []
+    training_jobs: list[tuple[str, list[Path], str]] = []
     for set_key, group in final_groups:
         first = group.iloc[0]
+        physical_set_dirs = sorted(
+            {path.parent for path in files_by_set.get(set_key, [])},
+            key=lambda path: str(path),
+        )
         training_jobs.append(
-            (set_key, Path(str(first["set_dir"])), str(first["ecotype"]))
+            (set_key, physical_set_dirs, str(first["ecotype"]))
         )
 
-    def load_training_job(job: tuple[str, Path, str]) -> tuple[str, np.ndarray]:
-        set_key, set_dir, ecotype = job
-        return set_key, read_training_diameters(set_dir, ecotype)
+    def load_training_job(job: tuple[str, list[Path], str]) -> tuple[str, np.ndarray]:
+        set_key, set_dirs, ecotype = job
+        arrays = [read_training_diameters(set_dir, ecotype) for set_dir in set_dirs]
+        arrays = [array for array in arrays if array.size]
+        pooled = np.concatenate(arrays) if arrays else np.array([], dtype=float)
+        return set_key, pooled
 
     loaded_training = parallel_map_ordered(
         load_training_job,
@@ -1394,8 +1501,17 @@ def build_set_metrics(
         n_extinct = int(fate_counts.get("extinct", 0))
         n_overflow = int(fate_counts.get("overflow", 0))
 
-        result_file = file_by_set.get(set_key)
-        set_dir = Path(str(first["set_dir"]))
+        physical_files = files_by_set.get(set_key, [])
+        physical_set_dirs = sorted(
+            {path.parent for path in physical_files},
+            key=lambda path: str(path),
+        )
+        resample_batches = sorted(
+            {
+                metadata_from_result_file(h_dir, path)["resample_batch"]
+                for path in physical_files
+            }
+        )
         training_diameters = training_by_set.get(
             set_key,
             np.array([], dtype=float),
@@ -1412,8 +1528,12 @@ def build_set_metrics(
             "ecotype": str(first["ecotype"]),
             "set_id": str(first["set_id"]),
             "set_key": set_key,
-            "set_dir": str(set_dir),
-            "final_population_result_file": str(result_file) if result_file else "",
+            "n_resample_batches": len(resample_batches),
+            "resample_batches": ",".join(resample_batches),
+            "set_dir": str(physical_set_dirs[0]) if physical_set_dirs else str(first["set_dir"]),
+            "set_dirs": ";".join(str(path) for path in physical_set_dirs),
+            "final_population_result_file": str(physical_files[0]) if physical_files else "",
+            "final_population_result_files": ";".join(str(path) for path in physical_files),
             "n_sims": n_sim,
             "n_alive": n_alive,
             "n_extinct": n_extinct,
@@ -2231,7 +2351,7 @@ def main() -> None:
         if not result_files:
             raise RuntimeError(
                 "No final_population_results.csv files found. Expected layout:\n"
-                f"  {h_dir}/<question>/resampled_fits/<ecotype>/set_001/final_population_results.csv"
+                f"  {h_dir}/<question>/resampled_fits[_N]/<ecotype>/set_001/final_population_results.csv"
             )
         LOGGER.info("discovered %d optimizer-history file(s)", len(result_files))
 
@@ -2239,17 +2359,35 @@ def main() -> None:
         last_optimizer_rows = get_last_optimizer_rows(optimizer_history)
         optimizer_summary = summarize_optimizer_history(optimizer_history)
 
-    unique_result_file_by_set: dict[str, Path] = {}
+    # Keep exactly one result file per PHYSICAL set directory when loading final
+    # stochastic outputs. This prevents --include-nonstandard-files from loading
+    # the same final_sims directory multiple times, while still retaining every
+    # resampled_fits* batch for pooling.
+    physical_result_file_by_set: dict[str, Path] = {}
     for result_file in result_files:
-        set_key = metadata_from_result_file(h_dir, result_file)["set_key"]
-        unique_result_file_by_set.setdefault(set_key, result_file)
-    unique_result_files = list(unique_result_file_by_set.values())
-    LOGGER.info("unique parameter sets to inspect: %d", len(unique_result_files))
+        metadata = metadata_from_result_file(h_dir, result_file)
+        physical_result_file_by_set.setdefault(metadata["physical_set_key"], result_file)
+    physical_result_files = list(physical_result_file_by_set.values())
+
+    logical_set_keys = {
+        metadata_from_result_file(h_dir, path)["set_key"]
+        for path in physical_result_files
+    }
+    resample_batches = {
+        metadata_from_result_file(h_dir, path)["resample_batch"]
+        for path in physical_result_files
+    }
+    LOGGER.info(
+        "physical parameter-set directories to inspect: %d across %d resampled_fits* batch(es)",
+        len(physical_result_files),
+        len(resample_batches),
+    )
+    LOGGER.info("logical pooled parameter sets: %d", len(logical_set_keys))
 
     with logged_stage("load final stochastic simulation summaries"):
         final_sim = load_all_final_sim_summaries(
             h_dir,
-            unique_result_files,
+            physical_result_files,
             args.workers,
             args.progress_every,
         )
@@ -2263,7 +2401,7 @@ def main() -> None:
     with logged_stage("load yearly biological summaries"):
         yearly_sim = load_all_yearly_summaries(
             h_dir,
-            unique_result_files,
+            physical_result_files,
             args.workers,
             args.progress_every,
         )
@@ -2279,7 +2417,7 @@ def main() -> None:
         set_metrics = build_set_metrics(
             final_sim,
             yearly_set,
-            unique_result_files,
+            physical_result_files,
             h_dir,
             args,
             trajectory_targets,

@@ -162,6 +162,11 @@ public:
         y += move_distance * std::sin(move_angle);
     }
 
+    void translate(double dx, double dy) {
+        x += dx;
+        y += dy;
+    }
+
     void accumulateDeadLeafArea(float prev_leaf_area) {
         dead_leaf_area = std::max(0.0f, 0.75f * dead_leaf_area + prev_leaf_area);
     }

@@ -12,3 +12,6 @@ tussock_model
 */*/resampled_fits/*/*/*.ini
 */*/resampled_fits/*/*/*/*
 *.txt
+*.status
+
+h*/*
