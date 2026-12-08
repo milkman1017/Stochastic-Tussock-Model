@@ -27,9 +27,12 @@ RADIAL_FORMS = {
     "logarithmic",
     "saturating",
     "exponential",
+    "full_quadratic",
+    "centered_gaussian",
+    "radial_hinge",
 }
 
-SCALE_RADIAL_FORMS = {"logarithmic", "saturating", "exponential"}
+SCALE_RADIAL_FORMS = {"logarithmic", "saturating", "exponential", "centered_gaussian", "radial_hinge"}
 
 CROWDING_FORMS = {
     "none",
@@ -41,8 +44,10 @@ CROWDING_FORMS = {
 
 ALL_MODEL_PARAM_NAMES = [
     "beta_survival",
+    "beta2_survival",
     "h_survival",
     "beta_reproduction",
+    "beta2_reproduction",
     "h_reproduction",
     "k_crowd_survival",
     "k_crowd_reproduction",
@@ -76,10 +81,6 @@ class OptimizationSettings:
     n_init: int
     tol_f: float
     tol_x: float
-    init_log10_span: float
-    step_frac: float
-    step_abs: float
-    optimize_log_space: bool
     cma_sigma: float
     cma_popsize: int
     cma_patience: int
@@ -95,6 +96,8 @@ class ConstraintSettings:
     early_extinction_weight: float
     overflow_frac_weight: float
     tiller_count_diameter_weight: float
+    spatial_reproduction_weight: float = 0.0
+    spatial_mortality_weight: float = 0.0
 
 
 @dataclass
@@ -179,7 +182,9 @@ def radial_params_for(process: str, form: str) -> list[str]:
     if form == "none":
         return []
     params = [f"beta_{process}"]
-    if form in SCALE_RADIAL_FORMS:
+    if form == "full_quadratic":
+        params.append(f"beta2_{process}")
+    elif form in SCALE_RADIAL_FORMS:
         params.append(f"h_{process}")
     return params
 
@@ -292,7 +297,9 @@ def read_parameter_constraints(config: configparser.ConfigParser) -> dict[str, P
     constraints = {name: ParameterConstraint() for name in ALL_MODEL_PARAM_NAMES}
     # h parameters are fitted distance scales and must stay strictly positive.
     constraints["h_survival"] = ParameterConstraint(lower=1e-3, upper=None)
+    constraints["beta2_survival"] = ParameterConstraint(lower=-0.2, upper=0.2)
     constraints["h_reproduction"] = ParameterConstraint(lower=1e-3, upper=None)
+    constraints["beta2_reproduction"] = ParameterConstraint(lower=-0.2, upper=0.2)
     constraints["k_crowd_survival"] = ParameterConstraint(lower=1e-12, upper=None)
     constraints["k_crowd_reproduction"] = ParameterConstraint(lower=1e-12, upper=None)
     constraints["crowd_threshold_survival"] = ParameterConstraint(lower=0.0, upper=None)
@@ -362,13 +369,9 @@ def load_combined_config(config_path: str, cli_sites=None):
         n_init=config.getint("Optimization", "n_init", fallback=5),
         tol_f=config.getfloat("Optimization", "tol_f", fallback=1e-3),
         tol_x=config.getfloat("Optimization", "tol_x", fallback=1e-3),
-        init_log10_span=config.getfloat("Optimization", "init_log10_span", fallback=1.0),
-        step_frac=config.getfloat("Optimization", "step_frac", fallback=0.2),
-        step_abs=config.getfloat("Optimization", "step_abs", fallback=0.3),
-        optimize_log_space=read_bool(config, "Optimization", "optimize_log_space", fallback=False),
         cma_sigma=config.getfloat("Optimization", "cma_sigma", fallback=0.5),
         cma_popsize=config.getint("Optimization", "cma_popsize", fallback=12),
-        cma_patience=config.getint("Optimization", "cma_patience", fallback=20),
+        cma_patience=config.getint("Optimization", "cma_patience", fallback=10),
     )
     constraints = ConstraintSettings(
         overgrown_radius_threshold=config.getfloat("Constraints", "overgrown_radius_threshold", fallback=2.5),
@@ -387,9 +390,17 @@ def load_combined_config(config_path: str, cli_sites=None):
             "tiller_count_diameter_weight",
             fallback=5.0,
         ),
+        spatial_reproduction_weight=config.getfloat(
+            "Constraints", "spatial_reproduction_weight", fallback=0.0),
+        spatial_mortality_weight=config.getfloat(
+            "Constraints", "spatial_mortality_weight", fallback=0.0),
     )
+    for name in ("spatial_reproduction_weight", "spatial_mortality_weight"):
+        value = getattr(constraints, name)
+        if not np.isfinite(value) or value < 0.0:
+            raise ValueError(f"{name} must be finite and nonnegative")
     plotting = PlotSettings(
-        plot_every=config.getint("Plotting", "plot_every", fallback=10),
+        plot_every=config.getint("Plotting", "plot_every", fallback=0),
         plot_kde=read_bool(config, "Plotting", "plot_kde", fallback=False),
         print_fail_breakdown=read_bool(config, "Plotting", "print_fail_breakdown", fallback=False),
     )
@@ -446,8 +457,10 @@ def _safe_makedirs(dirpath: str | Path):
 def default_parameter_values() -> OrderedDict:
     return OrderedDict([
         ("beta_survival", 0.0),
+        ("beta2_survival", 0.0),
         ("h_survival", 5.0),
         ("beta_reproduction", 0.0),
+        ("beta2_reproduction", 0.0),
         ("h_reproduction", 5.0),
         ("k_crowd_survival", 0.1),
         ("k_crowd_reproduction", 0.1),
@@ -488,12 +501,14 @@ def random_initial_parameters(
     active_params: list[str],
     param_constraints: dict[str, ParameterConstraint] | None = None,
     mechanisms: MechanismSettings | None = None,
+    rng: random.Random | None = None,
 ) -> OrderedDict:
+    rng = rng if rng is not None else random
     params = default_parameter_values()
     if param_constraints is None:
         param_constraints = {}
     def logu(lo, hi):
-        return 10 ** random.uniform(math.log10(lo), math.log10(hi))
+        return 10 ** rng.uniform(math.log10(lo), math.log10(hi))
     def beta_init(process: str) -> float:
         form = "linear"
         if mechanisms is not None:
@@ -505,17 +520,19 @@ def random_initial_parameters(
         # These are initialization ranges, not biological bounds. beta remains
         # sign-free so H1 can discover either increasing or decreasing radial effects.
         if form == "quadratic":
-            return random.uniform(-0.02, 0.02)
-        if form == "linear":
-            return random.uniform(-0.20, 0.20)
+            return rng.uniform(-0.02, 0.02)
+        if form in {"linear", "full_quadratic", "radial_hinge"}:
+            return rng.uniform(-0.20, 0.20)
         if form == "exponential":
-            return random.uniform(-1.0, 1.0)
-        return random.uniform(-5.0, 5.0)
+            return rng.uniform(-1.0, 1.0)
+        return rng.uniform(-5.0, 5.0)
     for name in active_params:
         if name == "beta_survival":
             params[name] = beta_init("survival")
         elif name == "beta_reproduction":
             params[name] = beta_init("reproduction")
+        elif name in {"beta2_survival", "beta2_reproduction"}:
+            params[name] = rng.uniform(-0.02, 0.02)
         elif name in {"h_survival", "h_reproduction"}:
             params[name] = logu(0.5, 30.0)
         elif name in {"k_crowd_survival", "k_crowd_reproduction"}:
@@ -534,13 +551,13 @@ def random_initial_parameters(
             else:
                 params[name] = logu(1e-4, 3.0)
         elif name in {"crowd_threshold_survival", "crowd_threshold_reproduction"}:
-            params[name] = random.uniform(0.0, 30.0)
+            params[name] = rng.uniform(0.0, 30.0)
         elif name in {"crowd_half_survival", "crowd_half_reproduction"}:
             params[name] = logu(0.5, 30.0)
         elif name in {"crowd_hill_survival", "crowd_hill_reproduction"}:
             params[name] = logu(0.5, 4.0)
         elif name == "leaf_offset":
-            params[name] = random.uniform(-200.0, 200.0)
+            params[name] = rng.uniform(-200.0, 200.0)
     for k in params:
         params[k] = coerce_model_param(k, params[k], param_constraints)
     return params
@@ -551,11 +568,13 @@ def initialize_random_parameter_file(
     active_params: list[str],
     param_constraints: dict[str, ParameterConstraint] | None = None,
     mechanisms: MechanismSettings | None = None,
+    rng: random.Random | None = None,
 ) -> OrderedDict:
     params = random_initial_parameters(
         active_params,
         param_constraints,
         mechanisms=mechanisms,
+        rng=rng,
     )
     write_parameter_file(params, param_file)
     return params
@@ -610,7 +629,10 @@ def sample_random_params_around(
         return basep * (10 ** random.uniform(-span, span))
     for k in active_params:
         base = float(base_params[k])
-        if k in {"beta_survival", "beta_reproduction"}:
+        if k in {"beta2_survival", "beta2_reproduction"}:
+            scale = max(0.005, abs(base) * 0.5)
+            out[k] = base + random.uniform(-scale, scale)
+        elif k in {"beta_survival", "beta_reproduction"}:
             scale = max(0.05, abs(base) * 0.5)
             out[k] = base + random.uniform(-scale, scale)
         elif k in {
@@ -862,6 +884,42 @@ def write_population_results(sim_df: pd.DataFrame, iteration_label: int, out_csv
         writer.writerow(row)
 
 
+def spatial_event_loss(df: pd.DataFrame, event: str, weight: float) -> tuple[float, float, int, int]:
+    """One-sided penalty per replicate, averaged over replicates with events.
+
+    The C++ simulator ranks parents among eligible survivors and dying tillers
+    among pre-mortality living tillers. It omits annual risk sets with fewer
+    than ten members. Within a replicate, all eligible events have equal
+    weight, and across replicates all defined means have equal weight.
+    No events => undefined mean; no spatial penalty (other losses still apply).
+    A disabled penalty can also read legacy summaries without the new columns.
+    """
+    if event not in {"birth", "death"}:
+        raise ValueError(f"Unknown radial event {event}")
+    q_col = f"mean_{event}_radial_percentile"
+    n_col = f"n_{event}_events"
+    if not {q_col, n_col}.issubset(df.columns):
+        if weight > 0.0:
+            raise ValueError(f"Spatial penalty enabled but {q_col}/{n_col} missing; "
+                             "recompile the updated C++ simulator and use fresh summaries.")
+        return 0.0, np.nan, 0, 0
+    known = pd.to_numeric(df["final_t"], errors="coerce").ge(0)
+    q = pd.to_numeric(df.loc[known, q_col], errors="coerce").to_numpy(dtype=float)
+    n = pd.to_numeric(df.loc[known, n_col], errors="coerce").to_numpy(dtype=float)
+    valid_count = np.isfinite(n) & (n >= 0) & (n == np.floor(n))
+    valid_q = np.isfinite(q) & (q >= 0.0) & (q <= 1.0)
+    invalid = ~valid_count | ((n > 0) & ~valid_q)
+    if weight > 0.0 and np.any(invalid):
+        raise ValueError(f"Invalid spatial event summaries for {event}; "
+                         "check simulator version and summary files.")
+    mask = valid_count & valid_q & (n > 0)
+    if not np.any(mask):
+        return 0.0, np.nan, 0, 0
+    values = q[mask]
+    bias = 2.0 * values - 1.0 if event == "birth" else 1.0 - 2.0 * values
+    return float(np.maximum(0.0, bias).mean()), float(values.mean()), int(mask.sum()), int(n[mask].sum())
+
+
 def diameter_objective(
     sim_outdir,
     num_sims,
@@ -907,6 +965,19 @@ def diameter_objective(
             "n_fit_sims": 0,
             "n_joint_sims": 0,
             "missing_frac": np.nan,
+            "spatial_reproduction_loss_raw": np.nan,
+            "spatial_mortality_loss_raw": np.nan,
+            "spatial_reproduction_loss_weighted": np.nan,
+            "spatial_mortality_loss_weighted": np.nan,
+            "mean_birth_radial_percentile": np.nan,
+            "mean_death_radial_percentile": np.nan,
+            "n_birth_spatial_sims": 0,
+            "n_death_spatial_sims": 0,
+            "n_birth_events": 0,
+            "n_death_events": 0,
+            "loss_without_spatial": float("inf"),
+            "spatial_reproduction_weight": constraints.spatial_reproduction_weight,
+            "spatial_mortality_weight": constraints.spatial_mortality_weight,
         }
         return float("inf"), components
     obs_std = (
@@ -1012,7 +1083,13 @@ def diameter_objective(
         w_early_ext * obs_std * early_extinction_loss
     )
     overflow_loss_weighted = w_over * obs_std * overflow_frac
-    loss = (
+    w_birth = constraints.spatial_reproduction_weight
+    w_death = constraints.spatial_mortality_weight
+    birth_loss, birth_q, n_birth_sims, n_birth = spatial_event_loss(df, "birth", w_birth)
+    death_loss, death_q, n_death_sims, n_death = spatial_event_loss(df, "death", w_death)
+    birth_loss_weighted = w_birth * obs_std * birth_loss
+    death_loss_weighted = w_death * obs_std * death_loss
+    loss_without_spatial = (
         fit_loss_weighted
         + sd_loss_weighted
         + tiller_count_diameter_loss_weighted
@@ -1020,6 +1097,7 @@ def diameter_objective(
         + early_extinction_loss_weighted
         + overflow_loss_weighted
     )
+    loss = loss_without_spatial + birth_loss_weighted + death_loss_weighted
     components = {
         "loss": float(loss),
         # Raw terms.
@@ -1053,6 +1131,19 @@ def diameter_objective(
         "extinct_frac_weight": float(w_ext),
         "early_extinction_weight": float(w_early_ext),
         "overflow_frac_weight": float(w_over),
+        "spatial_reproduction_loss_raw": birth_loss,
+        "spatial_mortality_loss_raw": death_loss,
+        "spatial_reproduction_loss_weighted": birth_loss_weighted,
+        "spatial_mortality_loss_weighted": death_loss_weighted,
+        "mean_birth_radial_percentile": birth_q,
+        "mean_death_radial_percentile": death_q,
+        "n_birth_spatial_sims": n_birth_sims,
+        "n_death_spatial_sims": n_death_sims,
+        "n_birth_events": n_birth,
+        "n_death_events": n_death,
+        "loss_without_spatial": float(loss_without_spatial),
+        "spatial_reproduction_weight": float(w_birth),
+        "spatial_mortality_weight": float(w_death),
     }
     do_plot = (
         plotting.plot_every is not None
@@ -1102,7 +1193,8 @@ def diameter_objective(
             f"countdiam={tiller_count_diameter_loss_weighted:.3g} | "
             f"ext={extinct_loss_weighted:.3g} | "
             f"earlyext={early_extinction_loss_weighted:.3g} | "
-            f"over={overflow_loss_weighted:.3g}"
+            f"over={overflow_loss_weighted:.3g} | "
+            f"birthpos={birth_loss_weighted:.3g} | deathpos={death_loss_weighted:.3g}"
         )
         ax.set_xlabel("Tussock Diameter")
         plt.savefig(
@@ -1159,134 +1251,205 @@ def write_optimization_results(
         writer.writerow(row)
 
 
-def pycma_optimize(f, x0, sigma0, max_evals, tol_f, tol_x, project_fn, popsize=0, patience=20):
-    """Run CMA-ES using pycma's maintained CMAEvolutionStrategy.
-    The objective `f` should accept an already-projected vector. We still call
-    project_fn before evaluation because this model uses custom parameter
-    constraints/transforms outside of pycma's native bounds system.
+def pycma_optimize(f, x0, sigma0, max_evals, tol_f, tol_x, project_fn,
+                   popsize=0, patience=10, bounds=None, seed=None,
+                   initial_loss=float("inf")):
+    """Run normalized CMA-ES with native bounds and generation-based stopping.
+
+    Patience measures consecutive generations without a cumulative improvement
+    greater than tol_f. Always retain the exact best evaluated solution, even
+    when its improvement is too small to reset the patience counter.
     """
     x0 = project_fn(np.array(x0, dtype=float))
     sigma0 = float(max(1e-12, sigma0))
-    max_evals = int(max(1, max_evals))
+    max_evals = max(0, int(max_evals))
+    tol_f = float(tol_f)
+    if not np.isfinite(tol_f) or tol_f < 0:
+        raise ValueError("tol_f must be finite and nonnegative")
     opts = {
         "maxfevals": max_evals,
-        "tolfun": float(tol_f),
+        "tolfun": tol_f,
         "tolx": float(tol_x),
         "verb_disp": 1,
         "verbose": -9,
     }
     if popsize is not None and int(popsize) > 0:
         opts["popsize"] = int(popsize)
+    if bounds is not None:
+        opts["bounds"] = bounds
+    if seed is not None:
+        opts["seed"] = int(seed)
     es = cma.CMAEvolutionStrategy(x0.tolist(), sigma0, opts)
     best_x = x0.copy()
-    best_f = float("inf")
+    best_f = float(initial_loss)
+    improvement_anchor = best_f
     evals = 0
-    generations_without_improvement = 0
-    while not es.stop() and evals < max_evals:
+    generations = 0
+    stagnant = 0
+    stop_reason = "evaluation_budget"
+    while evals < max_evals:
+        native_stop = es.stop()
+        if native_stop:
+            stop_reason = "CMA-ES: " + ", ".join(str(k) for k in native_stop)
+            break
+        if max_evals - evals < es.popsize:
+            stop_reason = "remaining_budget_smaller_than_population"
+            break
         xs = es.ask()
-        # pycma tell() requires at least mu solutions. Do not do a partial
-        # generation if the remaining evaluation budget is too small.
-        mu = int(es.sp.weights.mu)
-        remaining = max_evals - evals
-        if remaining < mu:
-            break
-        if remaining < len(xs):
-            break
-        xs_projected = []
         fvals = []
-        previous_best_f = best_f
-        generation_best = float("inf")
         for x in xs:
-            x_proj = project_fn(np.array(x, dtype=float))
+            x_proj = project_fn(np.asarray(x, dtype=float))
             fx = float(f(x_proj))
-            xs_projected.append(x_proj)
             fvals.append(fx)
             evals += 1
             if fx < best_f:
                 best_f = fx
                 best_x = x_proj.copy()
-            if fx < generation_best:
-                generation_best = fx
-        if len(fvals) < mu:
-            break
-        es.tell(xs_projected, fvals)
-        if best_f < previous_best_f - 1e-12:
-            generations_without_improvement = 0
+        es.tell(xs, fvals)
+        generations += 1
+        # Compare to the last meaningful improvement, not just the last
+        # generation: multiple small gains can together reset patience.
+        if np.isfinite(best_f) and (
+            not np.isfinite(improvement_anchor)
+            or (improvement_anchor - best_f) > tol_f
+        ):
+            improvement_anchor = best_f
+            stagnant = 0
         else:
-            generations_without_improvement += 1
-        if patience is not None and int(patience) > 0:
-            if generations_without_improvement >= int(patience):
-                break
+            stagnant += 1
+        if patience is not None and int(patience) > 0 and stagnant >= int(patience):
+            stop_reason = f"patience: {stagnant} generations without improvement > {tol_f:g}"
+            break
+    print(f"[CMA-ES] stop={stop_reason}; generations={generations}; "
+          f"evaluations={evals}/{max_evals}; best_loss={best_f:.6g}", flush=True)
     return best_x, best_f, evals
 
 
-def build_projection_functions(
-    opt_settings: OptimizationSettings,
-    active_params: list[str],
-    template_params: OrderedDict,
-    param_constraints: dict[str, ParameterConstraint] | None = None,
-):
-    if param_constraints is None:
-        param_constraints = {}
-    constrained_idxs = {
-        name: i
-        for i, name in enumerate(active_params)
-        if has_parameter_constraint(name, param_constraints)
-    }
-    # Strictly positive scale/penalty parameters are represented in log space
-    # when optimize_log_space=true. beta, leaf_offset, and hinge thresholds stay
-    # on their natural scales.
-    positive_log_params = {
-        "h_survival", "h_reproduction",
-        "k_crowd_survival", "k_crowd_reproduction",
-        "crowd_half_survival", "crowd_half_reproduction",
-        "crowd_hill_survival", "crowd_hill_reproduction",
-    }
-    log_positive_idxs = {
-        name: i
-        for i, name in enumerate(active_params)
-        if name in positive_log_params
-    }
-    def model_bound_to_x(v: float | None) -> float | None:
-        if v is None:
-            return None
-        return math.log(max(float(v), 1e-12))
-    def project_vec(x: np.ndarray) -> np.ndarray:
-        x = np.array(x, dtype=float)
-        x[~np.isfinite(x)] = 0.0
-        if opt_settings.optimize_log_space:
-            for name, idx in log_positive_idxs.items():
-                c = param_constraints.get(name, ParameterConstraint())
-                lo = model_bound_to_x(c.lower)
-                hi = model_bound_to_x(c.upper)
-                if lo is not None:
-                    x[idx] = max(lo, x[idx])
-                if hi is not None:
-                    x[idx] = min(hi, x[idx])
-            for name, idx in constrained_idxs.items():
-                if name in log_positive_idxs:
-                    continue
-                x[idx] = apply_parameter_constraint(name, x[idx], param_constraints)
-            return x
-        for name, idx in constrained_idxs.items():
-            x[idx] = apply_parameter_constraint(name, x[idx], param_constraints)
-        return x
-    def x_to_model_params(x: np.ndarray) -> OrderedDict:
-        x = project_vec(x)
-        vec = np.array(x, dtype=float).copy()
-        if opt_settings.optimize_log_space:
-            for idx in log_positive_idxs.values():
-                vec[idx] = math.exp(float(vec[idx]))
-        return vector_to_params(vec, template_params, active_params, param_constraints)
-    def params_to_x(params: OrderedDict) -> np.ndarray:
-        vec = params_to_vector(params, active_params)
-        x = vec.copy()
-        if opt_settings.optimize_log_space:
-            for idx in log_positive_idxs.values():
-                x[idx] = math.log(max(float(x[idx]), 1e-12))
-        return project_vec(x)
-    return project_vec, x_to_model_params, params_to_x
+@dataclass(frozen=True)
+class OptimizationCoordinate:
+    """Physical value -> optional nonlinear transform -> scaled CMA coordinate."""
+    name: str
+    kind: str
+    center: float
+    scale: float
+    lower: float | None
+    upper: float | None
+    log_reference: float = 1.0
 
+    def forward(self, value: float) -> float:
+        value = float(value)
+        if self.kind == "log":
+            value = math.log(value)
+        elif self.kind == "log1p":
+            value = math.log1p(value / self.log_reference)
+        return (value - self.center) / self.scale
+
+    def inverse(self, x: float) -> float:
+        # Clip only as a floating-point safety guard, not as search bound handling.
+        lo, hi = self.bounds()
+        if lo is not None:
+            x = max(lo, x)
+        if hi is not None:
+            x = min(hi, x)
+        if lo is not None and x == lo:
+            return float(self.lower)
+        if hi is not None and x == hi:
+            return float(self.upper)
+        v = self.center + self.scale * float(x)
+        if self.kind == "log":
+            return math.exp(v)
+        if self.kind == "log1p":
+            return self.log_reference * math.expm1(v)
+        return v
+
+    def bounds(self) -> tuple[float | None, float | None]:
+        return (
+            self.forward(self.lower) if self.lower is not None else None,
+            self.forward(self.upper) if self.upper is not None else None,
+        )
+
+
+def build_normalized_coordinates(active_params, param_constraints, mechanisms):
+    """Use numerical scales, not new biological bounds or priors.
+
+    Bounded positive parameters span six optimizer units in log space.
+    Nonnegative crowding with a zero bound uses log1p so zero is representable.
+    Beta scales reflect the existing form-specific initialization ranges.
+    With sigma=0.5, leaf_offset has an initial physical SD of 50 units.
+    """
+    coords = []
+    defaults = default_parameter_values()
+    for name in active_params:
+        c = param_constraints.get(name, ParameterConstraint())
+        lo, hi = c.lower, c.upper
+        if lo is not None and hi is not None and lo >= hi:
+            raise ValueError(f"Active parameter {name} needs lower < upper; disable fixed parameters instead.")
+        process = "survival" if name.endswith("survival") else "reproduction"
+        crowd_form = getattr(mechanisms, f"crowding_{process}_form", "linear")
+        radial_form = getattr(mechanisms, f"spatial_{process}_form", "linear")
+        kind = "linear"
+        reference = {"quadratic": 1e-7, "hill": 1e-3}.get(crowd_form, 1e-4)
+        positive = name.startswith(("h_", "crowd_half_", "crowd_hill_", "k_crowd_"))
+        if positive and lo is not None and lo >= 0:
+            if name.startswith("k_crowd_") and lo <= 1e-12:
+                kind = "log1p"
+            elif lo > 0:
+                kind = "log"
+            else:
+                kind = "log1p"
+        def transform(v):
+            if kind == "log":
+                return math.log(v)
+            if kind == "log1p":
+                return math.log1p(v / reference)
+            return float(v)
+        if kind != "linear":
+            if lo is not None and hi is not None:
+                a, b = transform(lo), transform(hi)
+                center, scale = (a + b) / 2.0, (b - a) / 6.0
+            else:
+                center, scale = transform(max(defaults[name], lo or 0.0)), 1.0
+        elif name == "leaf_offset":
+            center, scale = 0.0, 100.0
+        elif name.startswith("beta2_"):
+            center, scale = 0.0, 0.01
+        elif name.startswith("beta_"):
+            center = 0.0
+            scale = {"linear": 0.1, "quadratic": 0.01, "exponential": 1.0,
+                     "full_quadratic": 0.1, "radial_hinge": 0.1}.get(radial_form, 2.5)
+        elif lo is not None and hi is not None:
+            center, scale = (lo + hi) / 2.0, (hi - lo) / 6.0
+        else:
+            center, scale = defaults[name], max(abs(defaults[name]), 1.0)
+        coords.append(OptimizationCoordinate(name, kind, center, scale, lo, hi, reference))
+    return coords
+
+
+def build_projection_functions(active_params, template_params,
+                               param_constraints=None, mechanisms=None):
+    """Return projections, decoder, encoder, native bounds and coordinate metadata."""
+    param_constraints = param_constraints or {}
+    coords = build_normalized_coordinates(active_params, param_constraints, mechanisms)
+    limits = [c.bounds() for c in coords]
+    bounds = [[lo for lo, _ in limits], [hi for _, hi in limits]]
+    def project_vec(x):
+        x = np.asarray(x, dtype=float).copy()
+        if x.shape != (len(coords),) or not np.isfinite(x).all():
+            raise ValueError("Invalid optimization vector")
+        for i, (lo, hi) in enumerate(limits):
+            if lo is not None:
+                x[i] = max(lo, x[i])
+            if hi is not None:
+                x[i] = min(hi, x[i])
+        return x
+    def x_to_model_params(x):
+        x = project_vec(x)
+        return vector_to_params(np.array([c.inverse(v) for c, v in zip(coords, x)]),
+                                template_params, active_params, param_constraints)
+    def params_to_x(params):
+        return project_vec(np.array([c.forward(apply_parameter_constraint(c.name, params[c.name],
+                                   param_constraints)) for c in coords], dtype=float))
+    return project_vec, x_to_model_params, params_to_x, bounds, coords
 
 def sample_training_subset(df: pd.DataFrame, percent: float, with_replacement: bool, rng: random.Random) -> pd.DataFrame:
     if df.empty:
@@ -1381,8 +1544,16 @@ def run_one_fit_set(set_idx: int,
             count_diameter_snapshot_csv,
             index=False,
         )
+        # Separate optimizer RNGs from the sampled training data and C++ RNGs.
+        # Separate initialization and CMA-ES seeds for reproducible fitting.
+        initialization_seed = set_rng.randrange(1, 2**31 - 1)
+        cma_seed = set_rng.randrange(1, 2**31 - 1)
+        initialization_rng = random.Random(initialization_seed)
         pd.DataFrame([{
             "set_idx": set_idx,
+            "initialization_seed": initialization_seed,
+            "cma_seed": cma_seed,
+            "normalize_coordinates": True,
             "site": site_tag,
             "seed": set_seed,
             "optimization_model_seed": optimization_model_seed,
@@ -1405,20 +1576,45 @@ def run_one_fit_set(set_idx: int,
             "tiller_count_diameter_csv",
             str(count_diameter_snapshot_csv),
         )
+        if not config_for_run.has_section("Optimization"):
+            config_for_run.add_section("Optimization")
+        # Obsolete input switches are ignored; the snapshot records actual behavior.
+        for obsolete in ("normalize_coordinates", "optimize_log_space", "step_frac", "step_abs", "init_log10_span"):
+            config_for_run.remove_option("Optimization", obsolete)
+        config_for_run.set("Optimization", "normalize_coordinates", "true")
+        config_for_run.set("Optimization", "optimize_log_space", "true")
+        config_for_run.set("Optimization", "cma_sigma", str(run_settings.optimization.cma_sigma))
+        config_for_run.set("Optimization", "cma_patience", str(run_settings.optimization.cma_patience))
+        if not config_for_run.has_section("Constraints"):
+            config_for_run.add_section("Constraints")
+        for name in ("spatial_reproduction_weight", "spatial_mortality_weight"):
+            config_for_run.set("Constraints", name, str(getattr(run_settings.constraints, name)))
+        config_for_run.set("Tussock Model", "write_yearly_during_optimization", str(
+            config_for_run.getboolean("Tussock Model", "write_yearly_during_optimization", fallback=False)).lower())
+        if not config_for_run.has_section("Plotting"):
+            config_for_run.add_section("Plotting")
+        config_for_run.set("Plotting", "plot_every", str(run_settings.plotting.plot_every))
         write_config_snapshot(config_for_run, run_config_snapshot)
         template_params = initialize_random_parameter_file(
             run_param_file,
             run_settings.active_params,
             run_settings.param_constraints,
             mechanisms=run_settings.mechanisms,
+            rng=initialization_rng,
         )
         axis_limits = fixed_axis_limits_from_observed(training_diameters, bins=30)
-        project_vec, x_to_model_params, params_to_x = build_projection_functions(
-            run_settings.optimization,
+        project_vec, x_to_model_params, params_to_x, cma_bounds, coordinates = build_projection_functions(
             run_settings.active_params,
             template_params,
             run_settings.param_constraints,
+            run_settings.mechanisms,
         )
+        if coordinates:
+            pd.DataFrame([dict(name=c.name, transform=c.kind, center=c.center,
+                               scale=c.scale, log_reference=c.log_reference,
+                               physical_lower=c.lower, physical_upper=c.upper,
+                               optimizer_lower=c.bounds()[0], optimizer_upper=c.bounds()[1])
+                          for c in coordinates]).to_csv(set_root / "optimization_coordinates.csv", index=False)
         cpp_outdir = set_root / "simulation_outputs"
         cpp_outdir.mkdir(parents=True, exist_ok=True)
         frames_dir = set_root / "mean_diameter_frames"
@@ -1437,6 +1633,11 @@ def run_one_fit_set(set_idx: int,
             params = x_to_model_params(x)
             write_parameter_file(params, run_param_file)
             write_parameter_snapshot(params, set_root)
+            if (run_settings.constraints.spatial_reproduction_weight > 0.0
+                    or run_settings.constraints.spatial_mortality_weight > 0.0):
+                # Never score stale spatial summaries left over from a candidate.
+                for old_summary in (cpp_outdir / "summaries").glob("summary_*.csv"):
+                    old_summary.unlink()
             tussock_model(
                 config_path=run_config_snapshot,
                 output_dir=cpp_outdir,
@@ -1490,11 +1691,12 @@ def run_one_fit_set(set_idx: int,
         else:
             best_init_loss = float("inf")
             best_init_params = OrderedDict(template_params)
-            for _ in range(run_settings.optimization.n_init):
+            for _ in range(min(max(1, run_settings.optimization.n_init), max(1, run_settings.optimization.max_evals))):
                 trial_params = random_initial_parameters(
                     run_settings.active_params,
                     run_settings.param_constraints,
                     mechanisms=run_settings.mechanisms,
+                    rng=initialization_rng,
                 )
                 x_trial = project_vec(params_to_x(trial_params))
                 loss_trial = objective_vec(x_trial)
@@ -1502,19 +1704,7 @@ def run_one_fit_set(set_idx: int,
                     best_init_loss = loss_trial
                     best_init_params = OrderedDict(trial_params)
             x0 = project_vec(params_to_x(best_init_params))
-            if run_settings.optimization.optimize_log_space:
-                sigma0 = run_settings.optimization.cma_sigma
-            else:
-                step_scales = []
-                for i in range(x0.size):
-                    mag = abs(x0[i])
-                    step_scales.append(
-                        run_settings.optimization.step_frac * mag
-                        if mag > 1e-12
-                        else run_settings.optimization.step_abs
-                    )
-                sigma0 = float(np.median(step_scales)) if step_scales else run_settings.optimization.cma_sigma
-                sigma0 = max(1e-6, sigma0)
+            sigma0 = run_settings.optimization.cma_sigma
             remaining_budget = max(0, run_settings.optimization.max_evals - eval_label)
             if remaining_budget > 0 and x0.size > 0:
                 best_x, _, _ = pycma_optimize(
@@ -1527,6 +1717,9 @@ def run_one_fit_set(set_idx: int,
                     project_vec,
                     run_settings.optimization.cma_popsize,
                     run_settings.optimization.cma_patience,
+                    bounds=cma_bounds,
+                    seed=cma_seed,
+                    initial_loss=best_init_loss,
                 )
                 if best_seen["params"] is None:
                     best_seen["params"] = x_to_model_params(best_x)

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -18,6 +19,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <utility>
 #include <unordered_map>
 #include <unordered_set>
 #include <deque>
@@ -173,6 +175,41 @@ double calculater0(const Tiller& tiller) {
     return std::sqrt(tiller.getX() * tiller.getX() + tiller.getY() * tiller.getY());
 }
 
+// Event ranks are diagnostics only: no change to probabilities, RNG, or geometry.
+// For each annual risk set, 0 = innermost and 1 = outermost. Ties use midranks.
+// Ten eligible tillers is a numerical/interpretive guard, not a fitted prior.
+static constexpr std::size_t MIN_SPATIAL_RISK_SET = 10;
+using RadialEvent = std::pair<double, bool>;
+struct RadialEventSummary {
+    double rank_sum = 0.0;
+    long long n_events = 0;
+    void accumulate(std::vector<RadialEvent>& risk_set) {
+        const std::size_t n = risk_set.size();
+        if (n < MIN_SPATIAL_RISK_SET) return;
+        if (std::none_of(risk_set.begin(), risk_set.end(),
+                         [](const RadialEvent& e) { return e.second; })) return;
+        // Reject the whole annual risk set if any coordinate is invalid.
+        if (std::any_of(risk_set.begin(), risk_set.end(),
+                        [](const RadialEvent& e) { return !std::isfinite(e.first); })) return;
+        std::sort(risk_set.begin(), risk_set.end(),
+                  [](const RadialEvent& a, const RadialEvent& b) { return a.first < b.first; });
+        for (std::size_t i = 0; i < n;) {
+            std::size_t j = i + 1;
+            while (j < n && risk_set[j].first == risk_set[i].first) ++j;
+            const double q = 0.5 * (static_cast<double>(i) + static_cast<double>(j - 1))
+                             / static_cast<double>(n - 1);
+            long long events = 0;
+            for (std::size_t k = i; k < j; ++k) events += risk_set[k].second;
+            rank_sum += q * static_cast<double>(events);
+            n_events += events;
+            i = j;
+        }
+    }
+    double mean() const {
+        return n_events > 0 ? rank_sum / static_cast<double>(n_events) : std::nan("");
+    }
+};
+
 static inline std::uint64_t cell_key(int cx, int cy) {
     return (
         static_cast<std::uint64_t>(static_cast<std::uint32_t>(cx)) << 32
@@ -202,16 +239,18 @@ struct MechanismConfig {
 
 struct ModelParams {
     // Radial effects are additive on the IPM linear-predictor (logit) scale.
-    // beta may be positive or negative. h is a positive fitted distance scale
-    // used only by logarithmic, saturating, and exponential forms.
+    // beta and beta2 may be positive or negative. h is a positive fitted
+    // distance scale for log, saturating, exponential, Gaussian and hinge forms.
     //
     // Crowding effects are also additive on the logit scale. With the default
     // linear crowding form, k_crowd >= 0 and each additional living neighbor
     // contributes -k_crowd to the linear predictor relative to a reference
     // density. Each additional neighbor multiplies odds by exp(-k_crowd).
     double beta_survival = 0.0;
+    double beta2_survival = 0.0;
     double h_survival = 5.0;
     double beta_reproduction = 0.0;
+    double beta2_reproduction = 0.0;
     double h_reproduction = 5.0;
     double k_crowd_survival = 0.0;
     double k_crowd_reproduction = 0.0;
@@ -293,136 +332,298 @@ static inline bool should_prune_dead(const Tiller& t) {
         && (std::abs(rnmc) <= EPS_M);
 }
 
+// One reusable workspace per worker thread. The spatial grid is a snapshot
+// of positions at the start of each pass, exactly as in the original solver.
+struct OverlapCell {
+    int x, y;
+    int head = -1;
+    int neighbor_heads[9];
+    int neighbor_count = 0;
+};
+
+struct OverlapWorkspace {
+    std::vector<double> radii, pass_x, pass_y;
+    std::vector<int> next_in_cell, cell_x, cell_y, cell_id, dense_grid;
+    std::vector<OverlapCell> cells;
+    std::unordered_map<std::uint64_t, int> sparse_grid;
+};
+
 void resolveOverlaps(std::vector<Tiller>& tillers, OverlapStats& stats) {
     const auto t0 = std::chrono::high_resolution_clock::now();
     stats = OverlapStats{};
     const int n = static_cast<int>(tillers.size());
     if (n < 2) {
-        const auto t1 = std::chrono::high_resolution_clock::now();
-        stats.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        stats.ms = std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - t0).count();
         return;
     }
     constexpr int MAX_PASSES = 40;
-    // Model coordinates are centimeters: 0.001 cm = 0.01 mm.
     constexpr double SLOP_CM = 0.001;
     constexpr double STIFFNESS = 0.90;
     constexpr double EPS_D2 = 1e-24;
-    // Effective radii do not change during one overlap-resolution call.
-    std::vector<double> radii(static_cast<std::size_t>(n), 0.0);
+    // Bound dense allocation; sparse or unusually wide grids use hashing.
+    constexpr std::size_t MAX_DENSE_CELLS = 1024 * 1024;
+    static thread_local OverlapWorkspace ws;
+    const auto count = static_cast<std::size_t>(n);
+    ws.radii.resize(count);
+    ws.pass_x.resize(count);
+    ws.pass_y.resize(count);
+    ws.next_in_cell.resize(count);
+    ws.cell_x.resize(count);
+    ws.cell_y.resize(count);
+    ws.cell_id.resize(count);
+    ws.cells.reserve(count);
+    auto& radii = ws.radii;
+    auto& next_in_cell = ws.next_in_cell;
+    auto& cells = ws.cells;
     double max_interaction_distance = 0.0;
     for (int i = 0; i < n; ++i) {
-        const double radius = std::max(
-            0.0,
-            tillers[static_cast<std::size_t>(i)].getEffectiveFootprintRadius()
-        );
-        radii[static_cast<std::size_t>(i)] = radius;
-        max_interaction_distance = std::max(
-            max_interaction_distance,
-            2.0 * radius
-        );
+        radii[i] = std::max(0.0, tillers[i].getEffectiveFootprintRadius());
+        max_interaction_distance = std::max(max_interaction_distance, 2.0 * radii[i]);
     }
     if (max_interaction_distance <= 0.0) {
-        const auto t1 = std::chrono::high_resolution_clock::now();
-        stats.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        stats.ms = std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - t0).count();
         return;
     }
-    // Any potentially overlapping pair must be in the same or an adjacent cell.
     const double cell_size = std::max(max_interaction_distance, 1e-9);
-    // Linked-list spatial hash: one map entry per occupied cell, with no
-    // separately allocated vector for each cell.
-    std::unordered_map<std::uint64_t, int> grid_heads;
-    grid_heads.reserve(static_cast<std::size_t>(n) * 2);
-    grid_heads.max_load_factor(0.7f);
-    std::vector<int> next_in_cell(static_cast<std::size_t>(n), -1);
-    std::vector<int> cell_x(static_cast<std::size_t>(n), 0);
-    std::vector<int> cell_y(static_cast<std::size_t>(n), 0);
     for (int pass = 0; pass < MAX_PASSES; ++pass) {
-        grid_heads.clear();
-        // Rebuild after each pass because positions changed.
+        double max_drift_x = 0.0, max_drift_y = 0.0;
+        int min_x = INT_MAX, max_x = INT_MIN;
+        int min_y = INT_MAX, max_y = INT_MIN;
         for (int i = 0; i < n; ++i) {
-            const auto idx = static_cast<std::size_t>(i);
-            const int cx = static_cast<int>(
-                std::floor(tillers[idx].getX() / cell_size)
-            );
-            const int cy = static_cast<int>(
-                std::floor(tillers[idx].getY() / cell_size)
-            );
-            cell_x[idx] = cx;
-            cell_y[idx] = cy;
-            auto [it, inserted] = grid_heads.try_emplace(cell_key(cx, cy), -1);
-            (void)inserted;
-            next_in_cell[idx] = it->second;
-            it->second = i;
+            // Preserve original division/floor, rather than multiplying by a
+            // reciprocal (which could change cell assignment at a boundary).
+            const int cx = static_cast<int>(std::floor(tillers[i].getX() / cell_size));
+            const int cy = static_cast<int>(std::floor(tillers[i].getY() / cell_size));
+            ws.cell_x[i] = cx;
+            ws.cell_y[i] = cy;
+            ws.pass_x[i] = tillers[i].getX();
+            ws.pass_y[i] = tillers[i].getY();
+            min_x = std::min(min_x, cx); max_x = std::max(max_x, cx);
+            min_y = std::min(min_y, cy); max_y = std::max(max_y, cy);
         }
+        // Pad the dense grid with an empty one-cell border. All nine neighbor
+        // lookups can then use direct indices without boundary branches.
+        const std::int64_t width = static_cast<std::int64_t>(max_x) - min_x + 3;
+        const std::int64_t height = static_cast<std::int64_t>(max_y) - min_y + 3;
+        const std::size_t dense_budget = std::min(MAX_DENSE_CELLS,
+            std::max<std::size_t>(4096, std::min(count, MAX_DENSE_CELLS / 16) * 16));
+        const bool dense = width > 0 && height > 0
+            && width <= static_cast<std::int64_t>(dense_budget)
+            && height <= static_cast<std::int64_t>(dense_budget) / width;
+        cells.clear();
+        auto dense_index = [&](int cx, int cy) -> std::size_t {
+            return static_cast<std::size_t>((static_cast<std::int64_t>(cy) - min_y + 1) * width
+                + (static_cast<std::int64_t>(cx) - min_x + 1));
+        };
+        if (dense) {
+            ws.dense_grid.assign(static_cast<std::size_t>(width * height), -1);
+        } else {
+            ws.sparse_grid.clear();
+            ws.sparse_grid.max_load_factor(0.7f);
+            if (ws.sparse_grid.bucket_count() * ws.sparse_grid.max_load_factor() < count)
+                ws.sparse_grid.reserve(count);
+        }
+        // Insert tillers in ascending index order, so each linked list is in
+        // descending index order, identical to the original hash solver.
+        for (int i = 0; i < n; ++i) {
+            const int cx = ws.cell_x[i], cy = ws.cell_y[i];
+            int id;
+            if (dense) {
+                int& slot = ws.dense_grid[dense_index(cx, cy)];
+                if (slot == -1) {
+                    slot = static_cast<int>(cells.size());
+                    cells.push_back(OverlapCell{cx, cy, -1, {}, 0});
+                }
+                id = slot;
+            } else {
+                auto [it, inserted] = ws.sparse_grid.try_emplace(
+                    cell_key(cx, cy), static_cast<int>(cells.size()));
+                if (inserted) cells.push_back(OverlapCell{cx, cy, -1, {}, 0});
+                id = it->second;
+            }
+            ws.cell_id[i] = id;
+            next_in_cell[i] = cells[id].head;
+            cells[id].head = i;
+        }
+        // Cache the nonempty neighboring list heads once per occupied cell.
+        // The gx-outer, gy-inner traversal order is unchanged.
+        for (auto& cell : cells) {
+            cell.neighbor_count = 0;
+            if (dense) {
+                const auto center = static_cast<std::int64_t>(dense_index(cell.x, cell.y));
+                for (int gx = -1; gx <= 1; ++gx) {
+                    for (int gy = -1; gy <= 1; ++gy) {
+                        const int id = ws.dense_grid[static_cast<std::size_t>(center + gx + gy * width)];
+                        if (id != -1) cell.neighbor_heads[cell.neighbor_count++] = cells[id].head;
+                    }
+                }
+            } else {
+                for (int gx = -1; gx <= 1; ++gx) {
+                    for (int gy = -1; gy <= 1; ++gy) {
+                        // Use widened addition to avoid overflow at int limits.
+                        const auto x = static_cast<std::int64_t>(cell.x) + gx;
+                        const auto y = static_cast<std::int64_t>(cell.y) + gy;
+                        if (x < INT_MIN || x > INT_MAX || y < INT_MIN || y > INT_MAX) continue;
+                        const auto found = ws.sparse_grid.find(cell_key(static_cast<int>(x), static_cast<int>(y)));
+                        if (found != ws.sparse_grid.end())
+                            cell.neighbor_heads[cell.neighbor_count++] = cells[found->second].head;
+                    }
+                }
+            }
+        }
+        // Evaluate five displacement distances along the collision normal.
+        // Scores are the sum of squared residual penetrations with third
+        // parties (living and dead). The focal pair is excluded because its
+        // separation is the same for every split of the correction.
+        //
+        // The grid is frozen for each pass, but scores use current positions.
+        // Expand queries by the largest displacement from the pass-start
+        // positions, so moved neighbors cannot disappear from the score.
+        constexpr std::array<double, 5> shares{{0.0, 0.25, 0.5, 0.75, 1.0}};
+        auto resistance = [&](int moving, int partner, double mx, double my) {
+            std::array<double, 5> score{};
+            const double x = tillers[moving].getX();
+            const double y = tillers[moving].getY();
+            const double reach = radii[moving] + 0.5 * max_interaction_distance;
+            const double left = std::min(x, x + mx) - reach;
+            const double right = std::max(x, x + mx) + reach;
+            const double bottom = std::min(y, y + my) - reach;
+            const double top = std::max(y, y + my) + reach;
+            const auto cell_bound = [&](double pos, int lo, int hi) {
+                return static_cast<std::int64_t>(std::clamp(
+                    std::floor(pos / cell_size), static_cast<double>(lo), static_cast<double>(hi)));
+            };
+            const auto x0 = cell_bound(left - max_drift_x, min_x, max_x);
+            const auto x1 = cell_bound(right + max_drift_x, min_x, max_x);
+            const auto y0 = cell_bound(bottom - max_drift_y, min_y, max_y);
+            const auto y1 = cell_bound(top + max_drift_y, min_y, max_y);
+            std::array<double, 5> px{}, py{};
+            for (std::size_t a = 0; a < shares.size(); ++a) {
+                px[a] = x + shares[a] * mx;
+                py[a] = y + shares[a] * my;
+            }
+            auto visit = [&](int head) {
+                for (int k = head; k != -1; k = next_in_cell[k]) {
+                    if (k == moving || k == partner) continue;
+                    const double kx = tillers[k].getX();
+                    const double ky = tillers[k].getY();
+                    if (kx < left || kx > right || ky < bottom || ky > top) continue;
+                    const double allowed = radii[moving] + radii[k] - SLOP_CM;
+                    if (allowed <= 0.0) continue;
+                    const double allowed2 = allowed * allowed;
+                    // Reject neighbors outside the swept segment before
+                    // considering any of the five trial locations.
+                    const double sx = std::max({std::min(x, x + mx) - kx,
+                                                kx - std::max(x, x + mx), 0.0});
+                    const double sy = std::max({std::min(y, y + my) - ky,
+                                                ky - std::max(y, y + my), 0.0});
+                    if (sx * sx + sy * sy >= allowed2) continue;
+                    for (std::size_t a = 0; a < shares.size(); ++a) {
+                        const double dx = px[a] - kx, dy = py[a] - ky;
+                        const double d2 = dx * dx + dy * dy;
+                        if (d2 < allowed2) {
+                            const double p = allowed - std::sqrt(d2);
+                            score[a] += p * p;
+                        }
+                    }
+                }
+            };
+            // Avoid enumerating vast empty rectangles for unusually sparse
+            // geometries. Both branches visit each relevant cell once.
+            const long double area = static_cast<long double>(x1 - x0 + 1)
+                                   * static_cast<long double>(y1 - y0 + 1);
+            if (area > static_cast<long double>(cells.size()) * 2.0L) {
+                for (const auto& cell : cells) {
+                    if (cell.x >= x0 && cell.x <= x1 && cell.y >= y0 && cell.y <= y1)
+                        visit(cell.head);
+                }
+            } else {
+                for (auto cx = x0; cx <= x1; ++cx) {
+                    for (auto cy = y0; cy <= y1; ++cy) {
+                        int id = -1;
+                        if (dense) {
+                            id = ws.dense_grid[dense_index(static_cast<int>(cx), static_cast<int>(cy))];
+                        } else {
+                            const auto it = ws.sparse_grid.find(cell_key(static_cast<int>(cx), static_cast<int>(cy)));
+                            if (it != ws.sparse_grid.end()) id = it->second;
+                        }
+                        if (id != -1) visit(cells[id].head);
+                    }
+                }
+            }
+            return score;
+        };
         long long overlaps_this_pass = 0;
         double max_penetration_this_pass = 0.0;
         for (int i = 0; i < n; ++i) {
-            const auto i_idx = static_cast<std::size_t>(i);
-            const int cx = cell_x[i_idx];
-            const int cy = cell_y[i_idx];
-            for (int gx = -1; gx <= 1; ++gx) {
-                for (int gy = -1; gy <= 1; ++gy) {
-                    const auto found = grid_heads.find(
-                        cell_key(cx + gx, cy + gy)
-                    );
-                    if (found == grid_heads.end()) continue;
-                    for (int j = found->second;
-                         j != -1;
-                         j = next_in_cell[static_cast<std::size_t>(j)]) {
-                        if (j <= i) continue;
-                        stats.candidates++;
-                        const auto j_idx = static_cast<std::size_t>(j);
-                        const double radius_sum = radii[i_idx] + radii[j_idx];
-                        if (radius_sum <= 0.0) continue;
-                        const double dx = tillers[j_idx].getX() - tillers[i_idx].getX();
-                        const double dy = tillers[j_idx].getY() - tillers[i_idx].getY();
-                        const double distance_squared = dx * dx + dy * dy;
-                        if (distance_squared >= radius_sum * radius_sum) continue;
-                        double distance = 0.0;
-                        double unit_x = 0.0;
-                        double unit_y = 0.0;
-                        if (distance_squared <= EPS_D2) {
-                            // Deterministic direction for coincident centers.
-                            const double theta =
-                                2.39996322972865332
-                                * static_cast<double>(i + j + 1);
-                            unit_x = std::cos(theta);
-                            unit_y = std::sin(theta);
-                        } else {
-                            distance = std::sqrt(distance_squared);
-                            const double inverse_distance = 1.0 / distance;
-                            unit_x = dx * inverse_distance;
-                            unit_y = dy * inverse_distance;
-                        }
-                        const double penetration = radius_sum - distance;
-                        if (penetration <= SLOP_CM) continue;
-                        const double correction =
-                            STIFFNESS * (penetration - SLOP_CM);
-                        const double movement_per_tiller = 0.5 * correction;
-                        const double movement_x = movement_per_tiller * unit_x;
-                        const double movement_y = movement_per_tiller * unit_y;
-                        tillers[i_idx].translate(-movement_x, -movement_y);
-                        tillers[j_idx].translate(movement_x, movement_y);
-                        overlaps_this_pass++;
-                        max_penetration_this_pass = std::max(
-                            max_penetration_this_pass,
-                            penetration
-                        );
+            const auto& cell = cells[ws.cell_id[i]];
+            for (int k = 0; k < cell.neighbor_count; ++k) {
+                // Lists are descending. Once j <= i, no later member can
+                // qualify. Original candidate counts are preserved.
+                for (int j = cell.neighbor_heads[k]; j > i; j = next_in_cell[j]) {
+                    stats.candidates++;
+                    const double radius_sum = radii[i] + radii[j];
+                    if (radius_sum <= SLOP_CM) continue;
+                    // Read live positions: previous corrections can move i or j.
+                    const double dx = tillers[j].getX() - tillers[i].getX();
+                    const double dy = tillers[j].getY() - tillers[i].getY();
+                    const double distance_squared = dx * dx + dy * dy;
+                    if (distance_squared >= radius_sum * radius_sum) continue;
+                    const bool coincident = distance_squared <= EPS_D2;
+                    const double distance = coincident ? 0.0 : std::sqrt(distance_squared);
+                    const double penetration = radius_sum - distance;
+                    // Avoid normalization/trigonometry for tolerated overlaps;
+                    // retain the exact original penetration comparison.
+                    if (penetration <= SLOP_CM) continue;
+                    double unit_x, unit_y;
+                    if (coincident) {
+                        const double theta = 2.39996322972865332 * static_cast<double>(i + j + 1);
+                        unit_x = std::cos(theta);
+                        unit_y = std::sin(theta);
+                    } else {
+                        const double inverse_distance = 1.0 / distance;
+                        unit_x = dx * inverse_distance;
+                        unit_y = dy * inverse_distance;
                     }
+                    const double correction = STIFFNESS * (penetration - SLOP_CM);
+                    const double mx = correction * unit_x;
+                    const double my = correction * unit_y;
+                    const auto cost_i = resistance(i, j, -mx, -my);
+                    const auto cost_j = resistance(j, i, mx, my);
+                    // Start at 50:50; prefer the least asymmetric split on
+                    // ties. This minimizes squared pair displacement among
+                    // the tied alternatives and avoids gratuitous translation.
+                    int best = 2;
+                    double best_cost = cost_i[2] + cost_j[2];
+                    for (const int a : {1, 3, 0, 4}) {
+                        const double cost = cost_i[a] + cost_j[4 - a];
+                        if (cost < best_cost - 1e-14) {
+                            best = a;
+                            best_cost = cost;
+                        }
+                    }
+                    const double fraction_i = shares[best];
+                    const double fraction_j = 1.0 - fraction_i;
+                    tillers[i].translate(-fraction_i * mx, -fraction_i * my);
+                    tillers[j].translate(fraction_j * mx, fraction_j * my);
+                    for (int moved : {i, j}) {
+                        max_drift_x = std::max(max_drift_x, std::abs(tillers[moved].getX() - ws.pass_x[moved]));
+                        max_drift_y = std::max(max_drift_y, std::abs(tillers[moved].getY() - ws.pass_y[moved]));
+                    }
+                    overlaps_this_pass++;
+                    max_penetration_this_pass = std::max(max_penetration_this_pass, penetration);
                 }
             }
         }
         stats.passes = pass + 1;
         stats.overlapped += overlaps_this_pass;
-        stats.max_penetration = std::max(
-            stats.max_penetration,
-            max_penetration_this_pass
-        );
-        // Pairs with penetration <= SLOP_CM are deliberately accepted.
+        stats.max_penetration = std::max(stats.max_penetration, max_penetration_this_pass);
         if (overlaps_this_pass == 0) break;
     }
-    const auto t1 = std::chrono::high_resolution_clock::now();
-    stats.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    stats.ms = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - t0).count();
 }
 
 static int count_alive_neighbors_at_position(const std::vector<Tiller>& tillers,
@@ -500,8 +701,10 @@ void readFromFile(const std::string& filename, ModelParams& p) {
         if (kv.count(key)) ref = kv[key];
     };
     set_if("beta_survival", p.beta_survival);
+    set_if("beta2_survival", p.beta2_survival);
     set_if("h_survival", p.h_survival);
     set_if("beta_reproduction", p.beta_reproduction);
+    set_if("beta2_reproduction", p.beta2_reproduction);
     set_if("h_reproduction", p.h_reproduction);
     set_if("k_crowd_survival", p.k_crowd_survival);
     set_if("k_crowd_reproduction", p.k_crowd_reproduction);
@@ -572,23 +775,34 @@ static inline bool is_valid_radial_form(const std::string& form) {
         || f == "quadratic"
         || f == "logarithmic"
         || f == "saturating"
-        || f == "exponential";
+        || f == "exponential"
+        || f == "full_quadratic"
+        || f == "centered_gaussian"
+        || f == "radial_hinge";
 }
 
 // Additive radial effect on the logit scale. Radius r is always in raw cm.
-// beta > 0 increases odds with distance; beta < 0 decreases odds with distance.
+// beta is signed; monotonic forms follow its sign. Nonmonotonic forms
+// may change direction with radius. beta2 is the signed quadratic coefficient.
 // All non-null forms satisfy g(0) = 0, so the empirical IPM baseline is
 // unchanged at the origin. h is fitted rather than tied to a target tussock size.
 static inline double radial_logit_effect(const std::string& form,
                                          double beta,
                                          double h,
-                                         double r) {
+                                         double r,
+                                         double beta2 = 0.0) {
     const std::string f = canonical_radial_form(form);
     const double rr = std::max(0.0, r);
     if (f == "none") return 0.0;
     if (f == "linear") return beta * rr;
     if (f == "quadratic") return beta * rr * rr;
+    if (f == "full_quadratic") return beta * rr + beta2 * rr * rr;
     const double hh = std::max(1e-6, std::abs(h));
+    if (f == "centered_gaussian") {
+        const double x = (rr - hh) / hh;
+        return beta * (std::exp(-x * x) - std::exp(-1.0));
+    }
+    if (f == "radial_hinge") return beta * std::max(0.0, rr - hh);
     if (f == "logarithmic") {
         return beta * std::log1p(rr / hh);
     }
@@ -718,7 +932,8 @@ static inline double survival_probability(const Tiller& t,
             radial_form,
             p.beta_survival,
             p.h_survival,
-            calculater0(t)
+            calculater0(t),
+            p.beta2_survival
         );
     if (use_crowding) {
         eta += crowding_logit_effect(
@@ -747,7 +962,8 @@ static inline double reproduction_probability(const Tiller& t,
             radial_form,
             p.beta_reproduction,
             p.h_reproduction,
-            calculater0(t)
+            calculater0(t),
+            p.beta2_reproduction
         );
     if (use_crowding) {
         eta += crowding_logit_effect(
@@ -820,7 +1036,8 @@ void simulate(const int max_sim_time,
               const std::string& param_file_path,
               const OutputMode mode,
               const int constraint_year,
-              const int alive_overflow_threshold) {
+              const int alive_overflow_threshold,
+              const bool write_yearly) {
     ModelParams params;
     readFromFile(param_file_path, params);
     MechanismConfig cfg = read_mechanisms(combined_ini_path);
@@ -851,21 +1068,22 @@ void simulate(const int max_sim_time,
         << "sim_id,final_t,final_diameter,alive_y,rmax_y,"
         << "overflow_t,extinct_t,missing_year,alive_final,LeafArea,"
         << "cumulative_births,cumulative_deaths,"
-        << "cumulative_tillers_created,mean_reproduction_probability\n";
-    // Yearly summaries are written in both SUMMARY and FULL mode so that the
-    // Python parameterization script can apply time-series biological priors
-    // without writing the full per-tiller CSV during optimization.
-    std::string yearly_dir = outdir + "/yearly_summaries";
-    std::ofstream yearly(
-        yearly_dir + "/yearly_summary_" + std::to_string(sim_id) + ".csv",
-        std::ios::trunc
-    );
-    yearly
-        << "sim_id,time_step,n_total,n_alive,n_dead,"
-        << "births,mean_reproduction_probability,"
-        << "cumulative_births,cumulative_deaths,"
-        << "cumulative_tillers_created,diameter,radius,"
-        << "leaf_area_mean,overflow\n";
+        << "cumulative_tillers_created,mean_reproduction_probability,"
+        << "mean_birth_radial_percentile,mean_death_radial_percentile,"
+        << "n_birth_events,n_death_events\n";
+    // Final simulations always retain yearly summaries. Optimization can
+    // opt in, but normally only writes the terminal summary used by the loss.
+    std::ofstream yearly;
+    if (write_yearly) {
+        yearly.open(outdir + "/yearly_summaries/yearly_summary_"
+                    + std::to_string(sim_id) + ".csv", std::ios::trunc);
+        yearly
+            << "sim_id,time_step,n_total,n_alive,n_dead,"
+            << "births,mean_reproduction_probability,"
+            << "cumulative_births,cumulative_deaths,"
+            << "cumulative_tillers_created,diameter,radius,"
+            << "leaf_area_mean,overflow\n";
+    }
     std::ofstream outputFile;
     std::ofstream simlog;
     std::vector<char> filebuf;
@@ -976,6 +1194,10 @@ void simulate(const int max_sim_time,
         static_cast<long long>(previous_step.size());
     double cumulative_repro_probability_sum = 0.0;
     long long cumulative_repro_probability_n = 0;
+    RadialEventSummary birth_radial, death_radial;
+    // Reuse buffers each year. Mortality risk set: all previously live tillers.
+    // Birth risk set: survivors eligible to reproduce, after growth.
+    std::vector<RadialEvent> birth_risk, death_risk;
     // ---------------------------------------------------------------------
     // Annual simulation
     // ---------------------------------------------------------------------
@@ -997,6 +1219,8 @@ void simulate(const int max_sim_time,
         std::vector<Tiller> newTillers;
         step_data.reserve(previous_step.size() + 256);
         newTillers.reserve(256);
+        birth_risk.clear();
+        death_risk.clear();
         int births_this_step = 0;
         int deaths_this_step = 0;
         double repro_probability_sum = 0.0;
@@ -1027,7 +1251,9 @@ void simulate(const int max_sim_time,
                     local_crowding,
                     cfg.crowding_radius_cm
                 );
-                if (dis(gen) < p_survive) {
+                const bool survived = dis(gen) < p_survive;
+                death_risk.emplace_back(calculater0(tiller), !survived);
+                if (survived) {
                     tiller.accumulateDeadLeafArea(
                         static_cast<float>(prev_area)
                     );
@@ -1079,7 +1305,13 @@ void simulate(const int max_sim_time,
                         repro_probability_sum += p_repro;
                         repro_probability_n++;
                     }
-                    if (!DISABLE_REPRO && dis(gen) < p_repro) {
+                    const bool reproduced = !DISABLE_REPRO && dis(gen) < p_repro;
+                    if (!DISABLE_REPRO) {
+                        // Parent position at reproduction, before daughter placement
+                        // or overlap resolution; compare only eligible survivors.
+                        birth_risk.emplace_back(calculater0(tiller), reproduced);
+                    }
+                    if (reproduced) {
                         births_this_step++;
                         cumulative_births++;
                         Tiller daughter =
@@ -1114,6 +1346,8 @@ void simulate(const int max_sim_time,
                 }
             }
         }
+        birth_radial.accumulate(birth_risk);
+        death_radial.accumulate(death_risk);
         const double mean_p_repro =
             (repro_probability_n > 0)
                 ? repro_probability_sum
@@ -1157,56 +1391,56 @@ void simulate(const int max_sim_time,
         );
         OverlapStats ostats;
         resolveOverlaps(step_data, ostats);
-        // Tussock-level yearly summary used by the Python loss function.
-        // Diameter includes living and retained dead tillers, uses each
-        // tiller's effective footprint edges on both axes, and trims the
-        // outermost 2.5% on each side.
-        const double yearly_diam =
-            calculate_robust_tussock_diameter(step_data);
-        const double yearly_radius =
-            0.5 * yearly_diam;
-        double yearly_leaf_sum = 0.0;
-        int yearly_leaf_n = 0;
-        for (const auto& tt : step_data) {
-            if (tt.getStatus() == 1) {
-                const double la = tt.getLeafArea();
-                if (std::isfinite(la)) {
-                    yearly_leaf_sum += la;
-                    yearly_leaf_n++;
+        // Skip the expensive edge sorting and yearly I/O in summary-only
+        // optimization mode. Neither is used by the terminal objective.
+        double yearly_diam = 0.0;
+        if (write_yearly) {
+            yearly_diam = calculate_robust_tussock_diameter(step_data);
+            const double yearly_radius =
+                0.5 * yearly_diam;
+            double yearly_leaf_sum = 0.0;
+            int yearly_leaf_n = 0;
+            for (const auto& tt : step_data) {
+                if (tt.getStatus() == 1) {
+                    const double la = tt.getLeafArea();
+                    if (std::isfinite(la)) {
+                        yearly_leaf_sum += la;
+                        yearly_leaf_n++;
+                    }
                 }
             }
+            const double yearly_leaf_mean =
+                (yearly_leaf_n > 0)
+                    ? yearly_leaf_sum
+                        / static_cast<double>(yearly_leaf_n)
+                    : std::nan("");
+            const int overflow_now =
+                (ss.overflow_t >= 0) ? 1 : 0;
+            yearly
+                << sim_id << ','
+                << time_step << ','
+                << n_total << ','
+                << n_alive << ','
+                << n_dead << ','
+                << births_this_step << ',';
+            if (std::isfinite(mean_p_repro)) {
+                yearly << mean_p_repro;
+            }
+            yearly
+                << ','
+                << cumulative_births << ','
+                << cumulative_deaths << ','
+                << cumulative_tillers_created << ','
+                << yearly_diam << ','
+                << yearly_radius << ',';
+            if (std::isfinite(yearly_leaf_mean)) {
+                yearly << yearly_leaf_mean;
+            }
+            yearly
+                << ','
+                << overflow_now
+                << '\n';
         }
-        const double yearly_leaf_mean =
-            (yearly_leaf_n > 0)
-                ? yearly_leaf_sum
-                    / static_cast<double>(yearly_leaf_n)
-                : std::nan("");
-        const int overflow_now =
-            (ss.overflow_t >= 0) ? 1 : 0;
-        yearly
-            << sim_id << ','
-            << time_step << ','
-            << n_total << ','
-            << n_alive << ','
-            << n_dead << ','
-            << births_this_step << ',';
-        if (std::isfinite(mean_p_repro)) {
-            yearly << mean_p_repro;
-        }
-        yearly
-            << ','
-            << cumulative_births << ','
-            << cumulative_deaths << ','
-            << cumulative_tillers_created << ','
-            << yearly_diam << ','
-            << yearly_radius << ',';
-        if (std::isfinite(yearly_leaf_mean)) {
-            yearly << yearly_leaf_mean;
-        }
-        yearly
-            << ','
-            << overflow_now
-            << '\n';
         if (time_step == constraint_year) {
             ss.missing_year = 0;
             ss.alive_y = n_alive;
@@ -1233,8 +1467,8 @@ void simulate(const int max_sim_time,
                     : std::nan("");
         }
         if (mode == OutputMode::FULL) {
-            const double diam =
-                calculate_robust_tussock_diameter(step_data);
+            // FULL mode always computes yearly_diam above. Reuse it.
+            const double diam = yearly_diam;
             simlog
                 << time_step << '\t'
                 << n_total << '\t'
@@ -1344,7 +1578,11 @@ void simulate(const int max_sim_time,
     if (std::isfinite(ss.mean_reproduction_probability)) {
         summary << ss.mean_reproduction_probability;
     }
-    summary << '\n';
+    summary << ',';
+    if (birth_radial.n_events > 0) summary << birth_radial.mean();
+    summary << ',';
+    if (death_radial.n_events > 0) summary << death_radial.mean();
+    summary << ',' << birth_radial.n_events << ',' << death_radial.n_events << '\n';
 }
 
 static std::string get_arg_value(int argc, char** argv, const std::string& name) {
@@ -1379,7 +1617,12 @@ int main(int argc, char** argv) {
     outdir = outdir_path.string();
     std::filesystem::create_directories(outdir);
     std::filesystem::create_directories(outdir + "/summaries");
-    std::filesystem::create_directories(outdir + "/yearly_summaries");
+    const bool write_yearly = mode == OutputMode::FULL || ini_get_bool(
+        runtime.config_path.string(), "Tussock Model",
+        "write_yearly_during_optimization", false);
+    if (write_yearly) {
+        std::filesystem::create_directories(outdir + "/yearly_summaries");
+    }
     if (mode == OutputMode::FULL) {
         std::filesystem::create_directories(outdir + "/sim_logs");
     }
@@ -1415,7 +1658,8 @@ int main(int argc, char** argv) {
                     runtime.param_file_path.string(),
                     mode,
                     runtime.constraint_year,
-                    runtime.alive_overflow_threshold
+                    runtime.alive_overflow_threshold,
+                    write_yearly
                 );
             }
         });
