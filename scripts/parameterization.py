@@ -58,6 +58,7 @@ ALL_MODEL_PARAM_NAMES = [
     "crowd_hill_survival",
     "crowd_hill_reproduction",
     "leaf_offset",
+    "reproduction_cost",
 ]
 
 
@@ -116,6 +117,7 @@ class MechanismSettings:
     spatial_reproduction_form: str
     crowding_survival_form: str
     crowding_reproduction_form: str
+    reproduction_cost_form: str = "none"
 
 
 @dataclass
@@ -217,6 +219,17 @@ def crowding_params_for(process: str, form: str) -> list[str]:
     return params
 
 
+# Fetcher, N. (1983). Optimal life-history characteristics and vegetative demography in Eriophorum vaginatum. Journal of Ecology 71(2):561-570. DOI: 10.2307/2259734.
+# Estimated survival costs of daughter production increased with age; the causal mechanism was not established. These alternative survival multipliers are hypotheses, not empirically fitted cost functions.
+REPRODUCTION_COST_FORMS = {"none", "immediate", "cumulative", "age_dependent"}
+
+def read_reproduction_cost_form(config):
+    form = config.get("Mechanisms", "reproduction_cost_form", fallback="none").strip()
+    if form not in REPRODUCTION_COST_FORMS:
+        raise ValueError(f"Unknown reproduction_cost_form: {form}")
+    return form
+
+
 def determine_active_params(config: configparser.ConfigParser) -> list[str]:
     mech = config["Mechanisms"] if config.has_section("Mechanisms") else {}
     survival_form = canonical_radial_form(mech.get("spatial_survival_form", "none"))
@@ -252,6 +265,8 @@ def determine_active_params(config: configparser.ConfigParser) -> list[str]:
         for name in crowding_params_for("reproduction", reproduction_crowding_form):
             if optimize_enabled(name, True):
                 active.append(name)
+    if read_reproduction_cost_form(config) != "none" and optimize_enabled("reproduction_cost", True):
+        active.append("reproduction_cost")
     # Preserve order and guard against accidental duplicates.
     out = []
     seen = set()
@@ -295,6 +310,7 @@ def parse_parameter_constraint(raw: str) -> ParameterConstraint:
 
 def read_parameter_constraints(config: configparser.ConfigParser) -> dict[str, ParameterConstraint]:
     constraints = {name: ParameterConstraint() for name in ALL_MODEL_PARAM_NAMES}
+    constraints["reproduction_cost"] = ParameterConstraint(lower=0.0, upper=1.5)
     # h parameters are fitted distance scales and must stay strictly positive.
     constraints["h_survival"] = ParameterConstraint(lower=1e-3, upper=None)
     constraints["beta2_survival"] = ParameterConstraint(lower=-0.2, upper=0.2)
@@ -420,6 +436,7 @@ def load_combined_config(config_path: str, cli_sites=None):
         crowding_reproduction_form=canonical_crowding_form(
             config.get("Mechanisms", "crowding_reproduction_form", fallback="linear")
         ),
+        reproduction_cost_form=read_reproduction_cost_form(config),
     )
     resampling = ResamplingSettings(
         n_sets=config.getint("Resampling", "n_sets", fallback=1),
@@ -471,6 +488,7 @@ def default_parameter_values() -> OrderedDict:
         ("crowd_hill_survival", 2.0),
         ("crowd_hill_reproduction", 2.0),
         ("leaf_offset", 0.0),
+        ("reproduction_cost", 0.0),
     ])
 
 
@@ -558,6 +576,8 @@ def random_initial_parameters(
             params[name] = logu(0.5, 4.0)
         elif name == "leaf_offset":
             params[name] = rng.uniform(-200.0, 200.0)
+        elif name == "reproduction_cost":
+            params[name] = rng.uniform(0.0, 1.5)
     for k in params:
         params[k] = coerce_model_param(k, params[k], param_constraints)
     return params
@@ -647,6 +667,8 @@ def sample_random_params_around(
             out[k] = base + random.uniform(-scale, scale)
         elif k == "leaf_offset":
             out[k] = base + random.uniform(-200.0, 200.0)
+        elif k == "reproduction_cost":
+            out[k] = base + random.uniform(-0.25, 0.25)
         else:
             out[k] = base
         out[k] = coerce_model_param(k, out[k], param_constraints)

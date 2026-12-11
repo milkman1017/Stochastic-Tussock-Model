@@ -11,8 +11,10 @@ tussock_model
 */*/resampled_fits/*/*/*/*
 *.txt
 *.status
+/*log*/
 
 h[0-9]/
 
 h*_analysis/yearly_summary_by_parameter_set.csv
 h*_analysis/yearly_simulation_summaries_compiled.csv
+/home/ubuntu/Stochastic-Tussock-Model/parameterization_configs/h1_full_configs*

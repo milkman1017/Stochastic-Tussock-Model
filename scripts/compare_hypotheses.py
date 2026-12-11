@@ -1,2506 +1,569 @@
 #!/usr/bin/env python3
+"""Compare fitted Eriophorum mechanisms; never change the optimizer or simulator."""
+# EMPIRICAL DAT
+# Curasi, S. R., Fetcher, N., Wright, K. S., Weldon, D. P., & Rocha, A. V.
+# (2023). Insights into the tussock growth form with model-data fusion.
+# New Phytologist 239: 562-575. https://doi.org/10.1111/nph.18751
+# Associated data/code archive: https://doi.org/10.5281/zenodo.6896732
+#   all_data.xlsx / pluck -> harvest diameter and living-tiller counts;
+#   eriophorum_tiller_count_diameter.csv -> expected local derivative.
+#   figS3.xlsx / Tussock Packing -> Fig. S3 living/dead counts and diameter;
+#   eriophorum_tiller_packing.csv -> expected local derivative.
+
+
+# Related survey (not directly loaded by this script):
+# Fetcher, N. & Shaver, G. R. (1982). Growth and tillering patterns within
+# tussocks of Eriophorum vaginatum. Ecography 5: 180-186.
+# https://doi.org/10.1111/j.1600-0587.1982.tb01034.x
+# fetcher1982surveys.xlsx and curasi2016surveys.xlsx are in the Curasi archive;
 
 from __future__ import annotations
-
 import argparse
+import configparser
 import logging
-import os
 import re
-import sys
-import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
-from functools import partial
 from pathlib import Path
-from typing import Callable, Iterable, Sequence, TypeVar
-
-import matplotlib.pyplot as plt
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 import numpy as np
 import pandas as pd
-
-
-LOGGER = logging.getLogger("higher_level_comparison")
-T = TypeVar("T")
-R = TypeVar("R")
-
-
-FINAL_POP_REQUIRED_COLUMNS = [
-    "iteration",
-    "alive_tussocks_final",
-    "extinct_tussocks_final",
-    "overflow_tussocks",
-    "avg_tussock_diameter",
-]
-
-FINAL_SUMMARY_COLUMNS = [
-    "sim_id",
-    "final_t",
-    "final_diameter",
-    "alive_y",
-    "rmax_y",
-    "overflow_t",
-    "extinct_t",
-    "missing_year",
-    "alive_final",
-    "LeafArea",
-    "cumulative_attempted_daughters",
-    "cumulative_established_births",
-    "cumulative_deaths",
-    "cumulative_tillers_created",
-    "cumulative_survival_evaluations",
-    "cumulative_survivals",
-    "cumulative_reproduction_evaluations",
-    "cumulative_establishment_evaluations",
-    "mean_survival_probability",
-    "mean_reproduction_probability",
-    "mean_establishment_probability",
-]
-
-YEARLY_METRICS = [
-    "n_total",
-    "n_alive",
-    "n_dead",
-    "deaths_this_step",
-    "survival_evaluations",
-    "survivors_this_step",
-    "reproduction_evaluations",
-    "attempted_daughters",
-    "establishment_evaluations",
-    "established_daughters",
-    "realized_survival_rate",
-    "realized_reproduction_rate",
-    "realized_establishment_rate",
-    "mean_survival_probability",
-    "mean_reproduction_probability",
-    "mean_establishment_probability",
-    "cumulative_attempted_daughters",
-    "cumulative_established_births",
-    "cumulative_deaths",
-    "cumulative_tillers_created",
-    "diameter",
-    "radius",
-    "leaf_area_mean",
-    "overflow",
-]
-
-FINAL_DISTRIBUTION_METRICS = [
-    "final_diameter",
-    "alive_final",
-    "LeafArea",
-    "cumulative_attempted_daughters",
-    "cumulative_established_births",
-    "cumulative_deaths",
-    "cumulative_tillers_created",
-    "mean_survival_probability",
-    "mean_reproduction_probability",
-    "mean_establishment_probability",
-    "establishment_success_rate",
-    "turnover_ratio",
-    "net_recruitment",
-    "births_per_final_alive",
-    "realized_survival_rate_overall",
-    "realized_reproduction_rate_overall",
-    "realized_establishment_rate_overall",
-]
-
-OPTIMIZER_HISTORY_METRICS = [
-    "prop_alive",
-    "prop_extinct",
-    "prop_overflow",
-    "avg_tussock_diameter",
-]
-
-BIOLOGICAL_PLAUSIBILITY_COMPONENTS = [
-    "prior_alive_trajectory_penalty",
-    "prior_population_growth_penalty",
-    "prior_young_radius_growth_penalty",
-    "prior_mature_plateau_penalty",
-    "prior_turnover_penalty",
-    "prior_birth_timing_penalty",
-    "prior_death_timing_penalty",
-    "prior_demographic_activity_penalty",
-]
-
-BIOLOGICAL_PRIOR_REFERENCE = (
-    "Broad Eriophorum vaginatum priors informed by Fetcher & Shaver (1982, 1983), "
-    "Chandler et al. (2015), and Curasi et al. (2023; doi:10.1111/nph.18751). "
-    "They are intended as weak plausibility constraints, not exact observations."
-)
-
-
-# ---------------------------------------------------------------------------
-# CLI and generic helpers
-# ---------------------------------------------------------------------------
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Compare hypothesis/question outputs from one h-dir. Expected layout: "
-            "<h_dir>/<question>/resampled_fits[_N]/<ecotype>/set_001/. "
-            "All matching resampled_fits, resampled_fits_1, resampled_fits_2, ... "
-            "directories are pooled into the same logical question/ecotype/set grouping."
-        )
-    )
-    parser.add_argument("--h-dir", required=True, help="Top hypothesis directory.")
-    parser.add_argument(
-        "--ecotype",
-        default="",
-        help="Optional ecotype/site restriction. Empty means combine all ecotypes.",
-    )
-    parser.add_argument(
-        "--out-dir",
-        default=None,
-        help="Output directory. Defaults inside --h-dir.",
-    )
-    parser.add_argument("--plot-dpi", type=int, default=250)
-    parser.add_argument("--title", default=None)
-    parser.add_argument(
-        "--include-nonstandard-files",
-        action="store_true",
-        help="Also include final_population_results*.csv files.",
-    )
-
-    # Optional biological gates. With the defaults, no hard gate is imposed.
-    parser.add_argument("--min-alive", type=float, default=None)
-    parser.add_argument("--max-extinct", type=float, default=None)
-    parser.add_argument("--max-overflow", type=float, default=None)
-
-    # Dimensionless score weights.
-    parser.add_argument("--weight-diameter", type=float, default=1.0)
-    parser.add_argument("--weight-extinct", type=float, default=1.0)
-    parser.add_argument("--weight-overflow", type=float, default=1.0)
-    parser.add_argument("--weight-trajectory", type=float, default=1.0)
-    parser.add_argument(
-        "--weight-plausibility",
-        type=float,
-        default=2.0,
-        help=(
-            "Weight for the default biological-plausibility loss. This loss is "
-            "calculated from the simulated yearly trajectories even when no "
-            "empirical trajectory-target CSV is supplied."
-        ),
-    )
-    parser.add_argument(
-        "--disable-plausibility-score",
-        action="store_true",
-        help="Disable the default biological-plausibility contribution to model ranking.",
-    )
-    parser.add_argument(
-        "--missing-diameter-penalty",
-        type=float,
-        default=5.0,
-        help="Score contribution when diameter Wasserstein cannot be calculated.",
-    )
-    parser.add_argument(
-        "--q90-weight",
-        type=float,
-        default=0.5,
-        help="Question robust score = median set score + this * q90 set score.",
-    )
-
-    # Broad biological priors. These are deliberately configurable because the
-    # exact founding state, simulation duration, ecotype, and environment vary.
-    parser.add_argument(
-        "--prior-adult-alive-min",
-        type=float,
-        default=100.0,
-        help="Soft lower bound for live tillers in a mature tussock.",
-    )
-    parser.add_argument(
-        "--prior-adult-alive-max",
-        type=float,
-        default=600.0,
-        help="Soft upper bound for live tillers in a mature tussock.",
-    )
-    parser.add_argument(
-        "--prior-population-growth-rate",
-        type=float,
-        default=0.20,
-        help="Central early per-capita tiller growth rate used for the rough logistic prior.",
-    )
-    parser.add_argument(
-        "--prior-max-population-growth-rate",
-        type=float,
-        default=0.52,
-        help="Soft upper bound on annual log growth of live tiller number.",
-    )
-    parser.add_argument(
-        "--prior-alive-envelope-factor",
-        type=float,
-        default=4.0,
-        help="Multiplicative uncertainty around the rough live-tiller trajectory.",
-    )
-    parser.add_argument(
-        "--prior-mature-years",
-        type=float,
-        default=50.0,
-        help="Approximate time by which growth should be approaching an asymptote.",
-    )
-    parser.add_argument(
-        "--prior-young-radius-growth-min",
-        type=float,
-        default=0.05,
-        help="Soft lower bound for young-tussock radial growth in cm per year.",
-    )
-    parser.add_argument(
-        "--prior-young-radius-growth-max",
-        type=float,
-        default=0.45,
-        help="Soft upper bound for young-tussock radial growth in cm per year.",
-    )
-    parser.add_argument(
-        "--prior-mature-relative-growth-max",
-        type=float,
-        default=0.05,
-        help="Soft upper bound on late annual relative growth of live tiller number.",
-    )
-    parser.add_argument(
-        "--prior-mature-radius-growth-abs-max",
-        type=float,
-        default=0.10,
-        help="Soft bound on absolute late radius growth or decline in cm per year.",
-    )
-    parser.add_argument(
-        "--prior-first-birth-min-year",
-        type=float,
-        default=1.0,
-        help="Soft earliest plausible year of first established daughter production.",
-    )
-    parser.add_argument(
-        "--prior-first-birth-max-year",
-        type=float,
-        default=10.0,
-        help="Soft latest plausible year of first established daughter production.",
-    )
-    parser.add_argument(
-        "--prior-first-death-max-year",
-        type=float,
-        default=12.0,
-        help="Soft latest plausible year by which some tiller mortality should occur.",
-    )
-    parser.add_argument(
-        "--prior-turnover-ratio-min",
-        type=float,
-        default=0.25,
-        help="Soft lower bound on cumulative deaths divided by established births.",
-    )
-    parser.add_argument(
-        "--prior-turnover-ratio-max",
-        type=float,
-        default=1.75,
-        help="Soft upper bound on cumulative deaths divided by established births.",
-    )
-    parser.add_argument(
-        "--prior-min-active-event-year-fraction",
-        type=float,
-        default=0.10,
-        help="Soft minimum fraction of modeled years with births and with deaths.",
-    )
-    parser.add_argument(
-        "--prior-max-single-year-event-fraction",
-        type=float,
-        default=0.75,
-        help="Soft maximum fraction of all births or deaths occurring in one year.",
-    )
-    parser.add_argument(
-        "--max-plausibility-loss",
-        type=float,
-        default=2.0,
-        help=(
-            "Default biological gate: parameter sets above this plausibility loss "
-            "are marked as failing. Set to a negative value to disable this gate."
-        ),
-    )
-
-    parser.add_argument(
-        "--trajectory-targets-csv",
-        default=None,
-        help=(
-            "Optional CSV with time_step plus target metric columns. Optional "
-            "<metric>_scale columns define normalization scales."
-        ),
-    )
-    parser.add_argument(
-        "--bootstrap-reps",
-        type=int,
-        default=1000,
-        help="Hierarchical bootstrap replicates for fate confidence intervals.",
-    )
-    parser.add_argument("--bootstrap-seed", type=int, default=12345)
-    parser.add_argument(
-        "--workers",
-        type=int,
-        default=0,
-        help=(
-            "Reader/analysis worker threads. 0 chooses an automatic value; "
-            "1 disables parallel loading."
-        ),
-    )
-    parser.add_argument(
-        "--progress-every",
-        type=int,
-        default=25,
-        help="Log progress after this many completed parallel jobs.",
-    )
-    parser.add_argument(
-        "--log-level",
-        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
-        default="INFO",
-    )
-    parser.add_argument(
-        "--log-file",
-        default=None,
-        help="Log path. Defaults to <out-dir>/higher_level_comparison.log.",
-    )
-    parser.add_argument(
-        "--skip-plots",
-        action="store_true",
-        help="Skip plot generation when only tables are needed.",
-    )
-    parser.add_argument(
-        "--skip-large-compiled-csvs",
-        action="store_true",
-        help=(
-            "Skip the two potentially huge row-level CSVs while retaining all "
-            "set-, question-, and trajectory-summary outputs."
-        ),
-    )
-    return parser.parse_args()
-
-
-def resolve_workers(requested: int) -> int:
-    if requested < 0:
-        raise ValueError("--workers must be >= 0")
-    if requested == 0:
-        return max(1, min(32, os.cpu_count() or 1))
-    return max(1, requested)
-
-
-def setup_logging(log_file: Path, level_name: str) -> None:
-    log_file.parent.mkdir(parents=True, exist_ok=True)
-    LOGGER.handlers.clear()
-    LOGGER.setLevel(getattr(logging, level_name.upper()))
-    LOGGER.propagate = False
-
-    formatter = logging.Formatter(
-        fmt="%(asctime)s | %(levelname)-7s | %(threadName)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-    console = logging.StreamHandler(sys.stdout)
-    console.setFormatter(formatter)
-    LOGGER.addHandler(console)
-
-    file_handler = logging.FileHandler(log_file, mode="w", encoding="utf-8")
-    file_handler.setFormatter(formatter)
-    LOGGER.addHandler(file_handler)
-
-
-@contextmanager
-def logged_stage(name: str):
-    start = time.perf_counter()
-    LOGGER.info("START %s", name)
-    try:
-        yield
-    except Exception:
-        LOGGER.exception("FAILED %s after %.2f s", name, time.perf_counter() - start)
-        raise
-    else:
-        LOGGER.info("DONE  %s in %.2f s", name, time.perf_counter() - start)
-
-
-def parallel_map_ordered(
-    func: Callable[[T], R],
-    items: Sequence[T],
-    workers: int,
-    label: str,
-    progress_every: int,
-) -> list[R]:
-    item_list = list(items)
-    total = len(item_list)
-    if total == 0:
-        LOGGER.info("%s: nothing to process", label)
-        return []
-
-    progress_every = max(1, progress_every)
-    effective_workers = min(max(1, workers), total)
-    LOGGER.info("%s: %d jobs using %d thread(s)", label, total, effective_workers)
-    results: list[R | None] = [None] * total
-    failures = 0
-
-    if effective_workers == 1:
-        for index, item in enumerate(item_list):
-            try:
-                results[index] = func(item)
-            except Exception as exc:
-                failures += 1
-                LOGGER.warning("%s failed for %s: %s", label, item, exc)
-            completed = index + 1
-            if completed % progress_every == 0 or completed == total:
-                LOGGER.info("%s: %d/%d complete", label, completed, total)
-    else:
-        with ThreadPoolExecutor(
-            max_workers=effective_workers,
-            thread_name_prefix="reader",
-        ) as executor:
-            future_to_index = {
-                executor.submit(func, item): index
-                for index, item in enumerate(item_list)
-            }
-            completed = 0
-            for future in as_completed(future_to_index):
-                index = future_to_index[future]
-                item = item_list[index]
-                try:
-                    results[index] = future.result()
-                except Exception as exc:
-                    failures += 1
-                    LOGGER.warning("%s failed for %s: %s", label, item, exc)
-                completed += 1
-                if completed % progress_every == 0 or completed == total:
-                    LOGGER.info("%s: %d/%d complete", label, completed, total)
-
-    if failures:
-        LOGGER.warning("%s: completed with %d failed job(s)", label, failures)
-    return [result for result in results if result is not None]
-
-
-def write_csv_atomic(frame: pd.DataFrame, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_name(
-        f".{path.name}.tmp-{os.getpid()}-{time.time_ns()}"
-    )
-    start = time.perf_counter()
-    LOGGER.info("Writing %s (%d rows, %d columns)", path.name, len(frame), len(frame.columns))
-    try:
-        frame.to_csv(temp_path, index=False)
-        os.replace(temp_path, path)
-    except Exception:
-        temp_path.unlink(missing_ok=True)
-        raise
-    LOGGER.info("Wrote %s in %.2f s", path.name, time.perf_counter() - start)
-
-
-def is_set_dir_name(name: str) -> bool:
-    return re.fullmatch(r"set_\d+", str(name)) is not None
-
-
-def is_resampled_dir_name(name: str) -> bool:
-    """Match resampled_fits plus optionally numbered batches such as resampled_fits_2."""
-    return re.fullmatch(r"resampled_fits(?:_\d+)?", str(name)) is not None
-
-
-def resampled_dir_sort_key(path: Path) -> tuple[int, int, str]:
-    """Sort base resampled_fits first, then numbered batches numerically."""
-    if path.name == "resampled_fits":
-        return (0, 0, path.name)
-    match = re.fullmatch(r"resampled_fits_(\d+)", path.name)
-    if match:
-        return (1, int(match.group(1)), path.name)
-    return (2, 0, path.name)
-
-
-def infer_set_id(path: Path) -> str:
-    for part in path.parts:
-        if is_set_dir_name(part):
-            return part
-    return ""
-
-
-def numeric(series: pd.Series) -> pd.Series:
-    return pd.to_numeric(series, errors="coerce")
-
-
-def safe_divide(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
-    n = numeric(numerator)
-    d = numeric(denominator)
-    return pd.Series(np.where(np.isfinite(d) & (d > 0), n / d, np.nan), index=n.index)
-
-
-def finite_array(values: Iterable[float]) -> np.ndarray:
-    arr = np.asarray(list(values), dtype=float)
-    return arr[np.isfinite(arr)]
-
-
-def q(values: Iterable[float], probability: float) -> float:
-    arr = finite_array(values)
-    return float(np.quantile(arr, probability)) if arr.size else np.nan
-
-
-def robust_scale(values: Iterable[float]) -> float:
-    arr = finite_array(values)
-    if arr.size == 0:
-        return 1.0
-    iqr = float(np.quantile(arr, 0.75) - np.quantile(arr, 0.25))
-    if np.isfinite(iqr) and iqr > 1e-12:
-        return iqr
-    sd = float(np.std(arr, ddof=1)) if arr.size > 1 else 0.0
-    if np.isfinite(sd) and sd > 1e-12:
-        return sd
-    med = abs(float(np.median(arr)))
-    return med if med > 1e-12 else 1.0
-
-
-def capped_square(value: float, cap: float = 25.0) -> float:
-    if not np.isfinite(value):
-        return cap
-    return float(min(cap, max(0.0, value) ** 2))
-
-
-def interval_penalty(
-    value: float,
-    lower: float,
-    upper: float,
-    scale: float | None = None,
-) -> float:
-    """Zero inside an interval and a smooth squared penalty outside it."""
-    if not np.isfinite(value):
-        return 4.0
-    if lower > upper:
-        lower, upper = upper, lower
-    if scale is None or not np.isfinite(scale) or scale <= 0:
-        scale = max(upper - lower, abs(lower), abs(upper), 1.0)
-    if value < lower:
-        return capped_square((lower - value) / scale)
-    if value > upper:
-        return capped_square((value - upper) / scale)
-    return 0.0
-
-
-def upper_penalty(value: float, upper: float, scale: float) -> float:
-    if not np.isfinite(value):
-        return 4.0
-    return capped_square(max(0.0, value - upper) / max(scale, 1e-12))
-
-
-def lower_penalty(value: float, lower: float, scale: float) -> float:
-    if not np.isfinite(value):
-        return 4.0
-    return capped_square(max(0.0, lower - value) / max(scale, 1e-12))
-
-
-def linear_slope(x: Iterable[float], y: Iterable[float]) -> float:
-    x_arr = np.asarray(list(x), dtype=float)
-    y_arr = np.asarray(list(y), dtype=float)
-    keep = np.isfinite(x_arr) & np.isfinite(y_arr)
-    if int(keep.sum()) < 2:
-        return np.nan
-    x_kept = x_arr[keep]
-    y_kept = y_arr[keep]
-    if np.ptp(x_kept) <= 1e-12:
-        return np.nan
-    return float(np.polyfit(x_kept, y_kept, 1)[0])
-
-
-def logistic_population(time_values: np.ndarray, n0: float, carrying_capacity: float, rate: float) -> np.ndarray:
-    time_values = np.asarray(time_values, dtype=float)
-    n0 = max(float(n0), 1e-6)
-    carrying_capacity = max(float(carrying_capacity), n0 + 1e-6)
-    rate = max(float(rate), 1e-6)
-    ratio = (carrying_capacity - n0) / n0
-    return carrying_capacity / (1.0 + ratio * np.exp(-rate * time_values))
-
-
-def rough_alive_prior_bounds(
-    time_values: np.ndarray,
-    initial_alive: float,
-    args: argparse.Namespace,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return a weak logistic center and a multiplicative uncertainty envelope."""
-    time_values = np.asarray(time_values, dtype=float)
-    shifted_time = np.maximum(0.0, time_values - np.nanmin(time_values))
-    adult_center = 0.5 * (args.prior_adult_alive_min + args.prior_adult_alive_max)
-    center = logistic_population(
-        shifted_time,
-        max(initial_alive, 1.0),
-        adult_center,
-        args.prior_population_growth_rate,
-    )
-    factor = max(float(args.prior_alive_envelope_factor), 1.01)
-    lower = np.maximum(1.0, center / factor)
-    upper = np.minimum(
-        max(float(args.prior_adult_alive_max), 1.0) * 1.25,
-        center * factor,
-    )
-    return center, lower, upper
-
-
-def wasserstein_distance_1d(x: Iterable[float], y: Iterable[float]) -> float:
-    x_arr = finite_array(x)
-    y_arr = finite_array(y)
-    if x_arr.size == 0 or y_arr.size == 0:
-        return np.nan
-
-    x_sorted = np.sort(x_arr)
-    y_sorted = np.sort(y_arr)
-    n = x_sorted.size
-    m = y_sorted.size
-    i = j = 0
-    cdf_x = cdf_y = 0.0
-    previous = min(x_sorted[0], y_sorted[0])
-    distance = 0.0
-
-    while i < n or j < m:
-        next_x = x_sorted[i] if i < n else np.inf
-        next_y = y_sorted[j] if j < m else np.inf
-        current = min(next_x, next_y)
-        distance += abs(cdf_x - cdf_y) * (current - previous)
-
-        if next_x == current:
-            value = current
-            while i < n and x_sorted[i] == value:
-                i += 1
-            cdf_x = i / n
-        if next_y == current:
-            value = current
-            while j < m and y_sorted[j] == value:
-                j += 1
-            cdf_y = j / m
-        previous = current
-
-    return float(distance)
-
-
-def save_empty_plot(path: Path, title: str, message: str, dpi: int) -> None:
-    fig, ax = plt.subplots(figsize=(9, 4.5))
-    ax.axis("off")
-    ax.set_title(title)
-    ax.text(0.5, 0.5, message, ha="center", va="center", transform=ax.transAxes, wrap=True)
-    fig.tight_layout()
-    fig.savefig(path, dpi=dpi)
-    plt.close(fig)
-
-
-def metadata_from_result_file(h_dir: Path, result_file: Path) -> dict[str, str]:
-    relative = result_file.relative_to(h_dir)
-    parts = relative.parts
-    question = parts[0] if parts else ""
-    ecotype = ""
-    resample_batch = ""
-
-    for index, part in enumerate(parts):
-        if is_resampled_dir_name(part):
-            resample_batch = part
-            if index + 1 < len(parts):
-                ecotype = parts[index + 1]
-            break
-
-    set_id = infer_set_id(result_file)
-
-    # Logical set key deliberately excludes resample_batch. Thus, for example,
-    #   G_E_G/resampled_fits/ALL/set_001
-    #   G_E_G/resampled_fits_1/ALL/set_001
-    #   G_E_G/resampled_fits_2/ALL/set_001
-    # are pooled as one logical parameter set: G_E_G|ALL|set_001.
-    set_key = f"{question}|{ecotype}|{set_id}"
-
-    # Physical set key retains the batch for provenance and for constructing
-    # simulation IDs that remain unique when sim_id numbering restarts by batch.
-    physical_set_key = f"{question}|{resample_batch}|{ecotype}|{set_id}"
-
-    return {
-        "h_dir": h_dir.name,
-        "question": question,
-        "ecotype": ecotype,
-        "set_id": set_id,
-        "set_key": set_key,
-        "resample_batch": resample_batch,
-        "physical_set_key": physical_set_key,
-        "set_dir": str(result_file.parent),
-        "final_population_result_file": str(result_file),
-    }
-
-
-def add_unique_sim_key(
-    frame: pd.DataFrame,
-    source_column: str,
-) -> pd.DataFrame:
-    """Add a simulation key that stays unique across resampled_fits* batches."""
-    output = frame.copy()
-    physical = output["physical_set_key"].astype(str)
-    sim_values = numeric(output["sim_id"])
-
-    sim_text = pd.Series("", index=output.index, dtype=object)
-    finite = np.isfinite(sim_values)
-    if finite.any():
-        sim_text.loc[finite] = sim_values.loc[finite].map(
-            lambda value: str(int(value)) if float(value).is_integer() else f"{float(value):.12g}"
-        )
-
-    if source_column in output.columns:
-        fallback = output[source_column].astype(str)
-    else:
-        fallback = pd.Series(output.index.astype(str), index=output.index)
-
-    sim_text.loc[~finite] = "file:" + fallback.loc[~finite]
-    output["sim_key"] = physical + "|sim:" + sim_text.astype(str)
-    return output
-
-
-# ---------------------------------------------------------------------------
-# File discovery and optimizer history
-# ---------------------------------------------------------------------------
-
-
-def find_final_population_files(
-    h_dir: Path,
-    ecotype: str,
-    include_nonstandard_files: bool,
-) -> list[Path]:
-    """Discover optimizer/result files across every resampled_fits* batch.
-
-    Supported batch directories are exactly:
-      resampled_fits
-      resampled_fits_1
-      resampled_fits_2
-      ...
-
-    The suffix is retained as provenance metadata but is intentionally excluded
-    from the logical set key used for final simulation aggregation.
-    """
-    files: list[Path] = []
-    for question_dir in sorted(path for path in h_dir.iterdir() if path.is_dir()):
-        resampled_dirs = sorted(
-            (
-                path
-                for path in question_dir.iterdir()
-                if path.is_dir() and is_resampled_dir_name(path.name)
-            ),
-            key=resampled_dir_sort_key,
-        )
-
-        for resampled_dir in resampled_dirs:
-            ecotype_dirs = [resampled_dir / ecotype] if ecotype else sorted(
-                path for path in resampled_dir.iterdir() if path.is_dir()
-            )
-            for ecotype_dir in ecotype_dirs:
-                if not ecotype_dir.is_dir():
-                    continue
-                set_dirs = sorted(
-                    path for path in ecotype_dir.iterdir()
-                    if path.is_dir() and is_set_dir_name(path.name)
-                )
-                for set_dir in set_dirs:
-                    candidates = (
-                        sorted(set_dir.glob("final_population_results*.csv"))
-                        if include_nonstandard_files
-                        else [set_dir / "final_population_results.csv"]
-                    )
-                    files.extend(path for path in candidates if path.exists())
-    return files
-
-
-def load_optimizer_history(h_dir: Path, result_file: Path) -> pd.DataFrame:
-    frame = pd.read_csv(result_file)
-    for column in FINAL_POP_REQUIRED_COLUMNS:
-        if column not in frame.columns:
-            frame[column] = np.nan
-        frame[column] = numeric(frame[column])
-
-    metadata = metadata_from_result_file(h_dir, result_file)
-    for key, value in metadata.items():
-        frame[key] = value
-
-    # Overgrown is deprecated and deliberately excluded.
-    total = (
-        frame["alive_tussocks_final"].fillna(0)
-        + frame["extinct_tussocks_final"].fillna(0)
-        + frame["overflow_tussocks"].fillna(0)
-    )
-    frame["total_tussocks_classified"] = total
-    frame["prop_alive"] = np.where(total > 0, frame["alive_tussocks_final"] / total, np.nan)
-    frame["prop_extinct"] = np.where(total > 0, frame["extinct_tussocks_final"] / total, np.nan)
-    frame["prop_overflow"] = np.where(total > 0, frame["overflow_tussocks"] / total, np.nan)
-    return frame
-
-
-def load_all_optimizer_history(
-    h_dir: Path,
-    ecotype: str,
-    include_nonstandard_files: bool,
-    workers: int,
-    progress_every: int,
-) -> tuple[pd.DataFrame, list[Path]]:
-    files = find_final_population_files(h_dir, ecotype, include_nonstandard_files)
-    loader = partial(load_optimizer_history, h_dir)
-    frames = parallel_map_ordered(
-        loader,
-        files,
-        workers,
-        "optimizer histories",
-        progress_every,
-    )
-    frames = [frame for frame in frames if not frame.empty]
-    return (pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(), files)
-
-
-def get_last_optimizer_rows(history: pd.DataFrame) -> pd.DataFrame:
-    if history.empty:
-        return pd.DataFrame()
-
-    # Optimizer histories are kept separately by physical resampling batch for
-    # provenance. Final stochastic simulations are pooled later by logical set_key.
-    grouping_column = (
-        "physical_set_key"
-        if "physical_set_key" in history.columns
-        else "set_key"
-    )
-    rows: list[pd.Series] = []
-    for _, group in history.groupby(grouping_column, dropna=False):
-        group = group[np.isfinite(numeric(group["iteration"]))].copy()
-        if not group.empty:
-            rows.append(group.sort_values("iteration").iloc[-1])
-    return pd.DataFrame(rows).reset_index(drop=True) if rows else pd.DataFrame()
-
-
-def summarize_optimizer_history(history: pd.DataFrame) -> pd.DataFrame:
-    if history.empty:
-        return pd.DataFrame()
-    rows: list[dict[str, float | int | str]] = []
-    for (question, iteration), group in history.groupby(["question", "iteration"], dropna=False):
-        row: dict[str, float | int | str] = {
-            "question": str(question),
-            "iteration": float(iteration),
-            "n_sets": int(group["set_key"].nunique()),
-            "n_physical_sets": (
-                int(group["physical_set_key"].nunique())
-                if "physical_set_key" in group.columns
-                else int(group["set_key"].nunique())
-            ),
-            "n_resample_batches": (
-                int(group["resample_batch"].nunique())
-                if "resample_batch" in group.columns
-                else 1
-            ),
-            "n_ecotypes": int(group["ecotype"].nunique()),
-        }
-        for metric in OPTIMIZER_HISTORY_METRICS:
-            values = finite_array(group[metric])
-            row[f"{metric}_mean"] = float(np.mean(values)) if values.size else np.nan
-            row[f"{metric}_median"] = float(np.median(values)) if values.size else np.nan
-            row[f"{metric}_q10"] = q(values, 0.10)
-            row[f"{metric}_q90"] = q(values, 0.90)
-        rows.append(row)
-    return pd.DataFrame(rows).sort_values(["question", "iteration"]).reset_index(drop=True)
-
-
-# ---------------------------------------------------------------------------
-# Final stochastic simulation summaries
-# ---------------------------------------------------------------------------
-
-
-def read_training_diameters(set_dir: Path, ecotype: str) -> np.ndarray:
-    path = set_dir / "sampled_training_data.csv"
-    if not path.exists():
-        return np.array([], dtype=float)
-    try:
-        frame = pd.read_csv(path)
-    except Exception:
-        return np.array([], dtype=float)
-    if "diam" not in frame.columns:
-        return np.array([], dtype=float)
-    if ecotype and ecotype != "ALL" and "site" in frame.columns:
-        frame = frame[frame["site"].astype(str) == str(ecotype)]
-    return finite_array(numeric(frame["diam"]))
-
-
-def load_final_sim_summaries(h_dir: Path, result_file: Path) -> pd.DataFrame:
-    metadata = metadata_from_result_file(h_dir, result_file)
-    set_dir = result_file.parent
-    summary_dir = set_dir / "final_sims" / "summaries"
-    if not summary_dir.is_dir():
-        return pd.DataFrame()
-
-    frames: list[pd.DataFrame] = []
-    for path in sorted(summary_dir.glob("summary_*.csv")):
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+from matplotlib.collections import PatchCollection
+from matplotlib.patches import Circle
+from scipy.stats import wasserstein_distance
+from scipy.spatial import cKDTree
+
+LOG = logging.getLogger('tussock_analysis')
+KEY = ['question', 'ecotype', 'batch', 'set_id', 'set_key']
+FATES = ['alive', 'extinct', 'overflow', 'incomplete']
+COLORS = ['#2e7d55', '#bd5448', '#d99737', '#9ca3af']
+TRAJ = {'diameter':'Diameter (cm)', 'n_alive':'Living tillers',
+        'dead_mechanical':'Mechanical dead tillers', 'n_retired':'Retired records',
+        'living_density':'Living tillers / cm²', 'dead_density':'Mechanical dead / cm²',
+        'living_fraction':'Living fraction of footprints', 'births':'Annual births',
+        'deaths':'Annual deaths', 'per_capita_births':'Births / previous living tiller',
+        'per_capita_deaths':'Deaths / previous living tiller',
+        'mean_reproduction_probability':'Mean reproduction probability',
+        'diameter_growth_10yr':'10-year radial growth (cm/year)'}
+PACK = {'core_coverage':'Core covered fraction', 'core_void':'Core void fraction',
+        'core_multiple':'Core multiply covered fraction', 'contact_overlap_mean':'Mean relative contact overlap',
+        'excess_mm2_per_tiller':'Squared excess overlap (mm²/footprint)',
+        'nearest_sep_ratio':'Median nearest separation / sum radii',
+        'living_radial_mean':'Mean living radius / tussock radius',
+        'dead_radial_mean':'Mean dead radius / tussock radius'}
+
+def args_parse():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--h-dir',required=True,type=Path); p.add_argument('--out-dir',type=Path)
+    p.add_argument('--ecotype',default=''); p.add_argument('--title'); p.add_argument('--plot-dpi',type=int,default=180)
+    p.add_argument('--workers',type=int,default=4); p.add_argument('--progress-every',type=int,default=25)
+    p.add_argument('--log-level',default='INFO'); p.add_argument('--log-file',type=Path)
+    p.add_argument('--years',type=int,default=200,help='Fallback horizon if config_snapshot.ini missing.')
+    p.add_argument('--top-n',type=int,default=8,help='Detailed plots for top N mechanisms; 0 = all. Tables always include all.')
+    p.add_argument('--questions',nargs='+',help='Explicit mechanisms for detailed plots instead of top N.')
+    p.add_argument('--input-data',type=Path,default=Path('input_data'))
+    p.add_argument('--harvest',type=Path,help='Harvest CSV (d,N_alive) or all_data.xlsx.')
+    p.add_argument('--packing-reference',type=Path,help='Packing CSV (d,N_alive,N_dead) or figS3.xlsx.')
+    p.add_argument('--packing-years',nargs='+',type=int,default=[10,25,50,100,200])
+    p.add_argument('--packing-sims-per-set',type=int,default=1,help='Random reproducible survivor sample per physical set; 0 disables coordinate analysis.')
+    p.add_argument('--packing-failed-sims-per-set',type=int,default=1,help='Also sample failed runs for separate diagnostic packing tables.')
+    p.add_argument('--packing-seed',type=int,default=123); p.add_argument('--grid-size',type=int,default=200)
+    p.add_argument('--core-fraction',type=float,default=.7,help='Central disk radius / robust tussock radius.')
+    p.add_argument('--skip-packing',action='store_true'); p.add_argument('--skip-plots',action='store_true')
+    p.add_argument('--skip-large-compiled-csvs',action='store_true')
+    p.add_argument('--include-nonstandard-files',action='store_true',help='Retained compatibility flag; one physical set loaded once.')
+    p.add_argument('--min-alive',type=float); p.add_argument('--max-extinct',type=float); p.add_argument('--max-overflow',type=float)
+    p.add_argument('--weight-diameter',type=float,default=1); p.add_argument('--weight-extinct',type=float,default=1)
+    p.add_argument('--weight-overflow',type=float,default=1); p.add_argument('--missing-diameter-penalty',type=float,default=5); p.add_argument('--q90-weight',type=float,default=.5)
+    p.add_argument('--disable-plausibility-score',action='store_true',help='Compatibility flag: old heuristic score is always removed.')
+    return p.parse_args()
+
+def num(x): return pd.to_numeric(x,errors='coerce')
+def col(df,k): return num(df[k]) if k in df else pd.Series(np.nan,index=df.index,dtype=float)
+def div(a,b): return a/b.where(b>0)
+def finite(x):
+    a=np.asarray(x,dtype=float); return a[np.isfinite(a)]
+def median(x):
+    a=finite(x); return float(np.median(a)) if len(a) else np.nan
+
+def read(path):
+    try: return pd.read_csv(path)
+    except (OSError,ValueError,pd.errors.ParserError) as e:
+        LOG.warning('Cannot read %s: %s',path,e); return pd.DataFrame()
+
+def discover(a):
+    for q in sorted(a.h_dir.iterdir()):
+        if not q.is_dir(): continue
+        for b in sorted(q.iterdir()):
+            if not b.is_dir() or not re.fullmatch(r'resampled_fits(?:_\d+)?',b.name): continue
+            for e in sorted(b.iterdir()):
+                if not e.is_dir() or (a.ecotype and e.name!=a.ecotype): continue
+                for s in sorted(e.iterdir()):
+                    if s.is_dir() and re.fullmatch(r'set_\d+',s.name):
+                        yield s,dict(zip(KEY,[q.name,e.name,b.name,s.name,'|'.join([q.name,e.name,b.name,s.name])]))
+
+def load_set(job,a):
+    s,meta=job; cfg=configparser.ConfigParser(); cfg.read(s/'config_snapshot.ini')
+    horizon=cfg.getint('Tussock Model','nyears',fallback=a.years)
+    expected=cfg.getint('Tussock Model','nsims',fallback=0)
+    # final_population_results is written only after the final simulations.
+    completed=(s/'final_population_results.csv').is_file()
+    fs=[]; ys=[]; issues=[]
+    for path in sorted((s/'final_sims/summaries').glob('summary_*.csv')):
+        f=read(path)
+        if f.empty: continue
+        f=f.tail(1).copy(); f['sim_id']=int(path.stem.split('_')[-1]); fs.append(f)
+    if not completed: issues.append('no final_population_results completion marker')
+    f=pd.concat(fs,ignore_index=True) if fs else pd.DataFrame(columns=['sim_id'])
+    if expected and len(f)!=expected: issues.append(f'{len(f)}/{expected} terminal summaries')
+    # Missing/partial set is visible in inventory; do not compare partial fit as a completed set.
+    usable=completed and len(f)>0 and (not expected or len(f)==expected)
+    if not usable: issues.append('excluded from rankings and trajectories')
+    history=read(s/'optimization_results.csv') if (s/'optimization_results.csv').is_file() else pd.DataFrame()
+    if not history.empty and 'loss' in history and 'iteration' in history:
+        history=history.sort_values('iteration').copy(); history['best_loss']=num(history['loss']).cummin()
+        for k,v in meta.items(): history[k]=v
+    else: history=pd.DataFrame()
+    if usable:
+        n=col(f,'alive_final'); t=col(f,'final_t'); over=col(f,'overflow_t').ge(0); ext=(col(f,'extinct_t').ge(0)|n.eq(0)) & ~over
+        f['fate']=np.select([over,ext,n.gt(0)&t.ge(horizon)],['overflow','extinct','alive'],default='incomplete')
+        f['diameter']=col(f,'final_diameter'); f['n_alive']=n; f['n_mechanical']=col(f,'n_mechanical'); f['n_retired']=col(f,'n_retired')
+        f=derive(f)
+        for path in sorted((s/'final_sims/yearly_summaries').glob('yearly_summary_*.csv')):
+            sid=int(path.stem.split('_')[-1]); y=read(path)
+            if y.empty or 'time_step' not in y: continue
+            y['sim_id']=sid; y['time_step']=num(y['time_step']); y=y.dropna(subset=['time_step']).sort_values('time_step').drop_duplicates('time_step',keep='last')
+            y=derive(y)
+            y['births']=col(y,'births').fillna(col(y,'established_daughters'))
+            cd=col(y,'cumulative_deaths'); y['deaths']=col(y,'deaths_this_step').fillna(cd.diff())
+            # First annual row is a real demographic step, not a pre-event baseline.
+            if len(y) and y['time_step'].iloc[0]==0 and pd.isna(y['deaths'].iloc[0]): y.loc[y.index[0],'deaths']=cd.iloc[0]
+            prev=col(y,'n_alive').shift(); dt=y.time_step.diff()
+            y['per_capita_births']=div(y.births,prev).where(dt.eq(1)); y['per_capita_deaths']=div(y.deaths,prev).where(dt.eq(1))
+            lookup=y.set_index('time_step').diameter
+            y['diameter_growth_10yr']=(y.diameter-y.time_step.sub(10).map(lookup))/20
+            ys.append(y)
+        y=pd.concat(ys,ignore_index=True) if ys else pd.DataFrame()
+        if not y.empty: y=y.merge(f[['sim_id','fate']],on='sim_id',how='inner',validate='many_to_one')
+        for frame in (f,y):
+            for k,v in meta.items(): frame[k]=v
+            frame['set_dir']=str(s); frame['horizon']=horizon
+    else: f=pd.DataFrame(); y=pd.DataFrame()
+    # Training diameter provenance is local to the fit; see the header and config_snapshot.ini.
+    training=read(s/'sampled_training_data.csv') if (s/'sampled_training_data.csv').is_file() else pd.DataFrame()
+    if meta['ecotype']!='ALL' and 'site' in training: training=training[training.site.astype(str)==meta['ecotype']]
+    obs=finite(col(training,'diam')); obs=obs[obs>0]
+    return f,y,history,dict(meta,set_dir=str(s),horizon=horizon,expected_sims=expected,usable=usable,issues='; '.join(issues)),obs
+
+def derive(f):
+    f=f.copy(); d=col(f,'diameter'); n=col(f,'n_alive'); m=col(f,'n_mechanical'); retired=col(f,'n_retired')
+    # Never interpret n_dead as current mechanics unless independently known.
+    m=m.fillna((col(f,'n_total')-retired).where(retired.notna()))
+    f['diameter']=d; f['n_alive']=n; f['n_mechanical']=m; f['n_retired']=retired
+    f['dead_mechanical']=(m-n).where(m>=n); f['area_cm2']=np.pi*(d/2)**2
+    f['living_density']=div(n,f.area_cm2); f['dead_density']=div(f.dead_mechanical,f.area_cm2)
+    f['living_fraction']=div(n,m).where(m>=n); return f
+
+def concat(frames):
+    nonempty=[f for f in frames if not f.empty]; return pd.concat(nonempty,ignore_index=True) if nonempty else pd.DataFrame()
+
+def stats_by(df,keys,metrics):
+    if df.empty:return pd.DataFrame()
+    metrics=[m for m in metrics if m in df and col(df,m).notna().any()]
+    if not metrics:return df.groupby(keys,dropna=False).size().rename('n').reset_index()
+    g=df.groupby(keys,dropna=False)[metrics]; out=g.median().add_suffix('_median')
+    for q,tag in [(0.1,'q10'),(.9,'q90')]:out=out.join(g.quantile(q).add_suffix('_'+tag))
+    out=out.join(g.count().add_suffix('_n')); return out.reset_index()
+
+def set_metrics(f,y,h,inventory,obs_by,a):
+    rows=[]
+    for sk,g in f.groupby('set_key'):
+        r={k:g[k].iloc[0] for k in KEY}; n=len(g); surv=g[g.fate=='alive']; r['n_sims']=n
+        for fate in FATES:r['prop_'+fate]=(g.fate==fate).mean()
+        r['n_survivors']=len(surv); obs=obs_by[sk]; sim=finite(surv.diameter); sim=sim[sim>0]
+        w=wasserstein_distance(obs,sim) if len(obs) and len(sim) else np.nan
+        scale=np.std(obs,ddof=1) if len(obs)>1 else np.nan
+        r['diameter_w1_cm']=w; r['diameter_w1_normalized']=w/scale if scale>0 else np.nan
+        r['n_training_diameters']=len(obs)
+        for m in ['diameter','n_alive','dead_mechanical','living_density','dead_density','living_fraction','mean_birth_radial_percentile','mean_death_radial_percentile','total_dead_leaf_mass','total_root_necro_mass']:
+            r[m+'_median']=median(col(surv,m))
+        hg=h[h.set_key==sk] if not h.empty else pd.DataFrame()
+        r['best_training_loss']=num(hg.loss).min() if 'loss' in hg else np.nan
+        # Separate independent final stochastic runs and training objective (same training observations). No maturity/packing score.
+        r['diameter_fit_available']=np.isfinite(r['diameter_w1_normalized'])
+        # An all-failed set must not silently vanish from the score distribution.
+        fit=r['diameter_w1_normalized'] if r['diameter_fit_available'] else a.missing_diameter_penalty
+        r['comparison_score']=a.weight_diameter*fit+a.weight_extinct*r['prop_extinct']+a.weight_overflow*r['prop_overflow']+r['prop_incomplete'] if len(obs)>1 else np.nan
+        r['passes_gate']=all([a.min_alive is None or r['prop_alive']>=a.min_alive,a.max_extinct is None or r['prop_extinct']<=a.max_extinct,a.max_overflow is None or r['prop_overflow']<=a.max_overflow])
+        # Per-replicate age-window growth, only completed surviving trajectories.
+        yy=y[(y.set_key==sk)&(y.fate=='alive')] if not y.empty else pd.DataFrame()
+        for lo,hi in [(0,25),(25,50),(50,100),(100,200)]:
+            vals=[]
+            if not yy.empty:
+                for _,z in yy.groupby('sim_id'):
+                    z=z[z.time_step.between(lo,hi)].dropna(subset=['diameter']);
+                    if len(z)>1 and z.time_step.min()==lo and z.time_step.max()==hi:vals.append(np.polyfit(z.time_step,z.diameter/2,1)[0])
+            r[f'radial_growth_{lo}_{hi}_cm_yr']=median(vals)
+        for age in [25,50,100,200]:
+            r[f'diameter_at_{age}_cm']=median(yy.loc[yy.time_step.eq(age),'diameter']) if not yy.empty else np.nan
+        ratio=[]
+        if not yy.empty:
+            for _,z in yy.groupby('sim_id'):
+                d=z.set_index('time_step').diameter
+                if 50 in d and 200 in d and d.loc[200]>0:ratio.append(d.loc[50]/d.loc[200])
+        r['diameter_50_over_200_median']=median(ratio)
+        rows.append(r)
+    return pd.DataFrame(rows)
+
+def load_set_with_metrics(job,a):
+    # Calculate the unchanged metrics on this set's local frames in the worker.
+    # Avoid repeatedly scanning the full compiled yearly and optimizer tables.
+    f,y,h,inventory,obs=load_set(job,a)
+    metrics=set_metrics(f,y,h,pd.DataFrame([inventory]),{inventory['set_key']:obs},a) if not f.empty else pd.DataFrame()
+    return f,y,h,inventory,obs,metrics
+
+def packing_snapshot(g,diam,core_fraction,grid_size):
+    x=col(g,'X').to_numpy(); y=col(g,'Y').to_numpy(); r=col(g,'EffectiveFootprintRadius').fillna(col(g,'Radius')).to_numpy(); live=col(g,'Status').to_numpy()==1
+    valid=np.isfinite(x)&np.isfinite(y)&np.isfinite(r)&(r>0); x,y,r,live=x[valid],y[valid],r[valid],live[valid]
+    if not len(r) or not np.isfinite(diam) or diam<=0:return {},None
+    xy=np.column_stack([x,y]); center=np.median(xy,axis=0); xy-=center; R=diam/2; cr=R*core_fraction
+    axis=np.linspace(-cr,cr,grid_size,endpoint=False)+cr/grid_size; mask=axis[:,None]**2+axis[None,:]**2<=cr**2; coverage=np.zeros(mask.shape,dtype=np.int32)
+    for (xx,yy),rr in zip(xy,r):
+        i0,i1=np.searchsorted(axis,[xx-rr,xx+rr]); j0,j1=np.searchsorted(axis,[yy-rr,yy+rr]);
+        if i1>i0 and j1>j0:coverage[j0:j1,i0:i1]+=((axis[i0:i1][None,:]-xx)**2+(axis[j0:j1,None]-yy)**2<=rr**2)
+    cov=coverage[mask]; result={'core_coverage':np.mean(cov>0),'core_void':np.mean(cov==0),'core_multiple':np.mean(cov>1), 'n_mechanical_coord':len(r)}
+    tree=cKDTree(xy); pairs=tree.query_pairs(2*r.max(),output_type='ndarray')
+    result['n_contact_pairs']=0; result['excess_mm2_per_tiller']=0.; result['contact_overlap_mean']=np.nan
+    if len(pairs):
+        i,j=pairs.T; d=np.linalg.norm(xy[i]-xy[j],axis=1); rs=r[i]+r[j]; touching=d<rs
+        result['n_contact_pairs']=int(touching.sum()); result['contact_overlap_mean']=float(np.mean(1-d[touching]/rs[touching])) if touching.any() else np.nan
+        result['excess_mm2_per_tiller']=float(np.sum(np.maximum(.9*rs-d,0)**2)*100/len(r))
+    result['nearest_sep_ratio']=np.nan
+    if len(r)>1:
+        d,j=tree.query(xy,k=2); result['nearest_sep_ratio']=median(d[:,1]/(r+r[j[:,1]]))
+    radial=np.linalg.norm(xy,axis=1)/R
+    result['living_radial_mean']=float(np.mean(radial[live])) if live.any() else np.nan
+    result['dead_radial_mean']=float(np.mean(radial[~live])) if (~live).any() else np.nan
+    result['diameter']=diam; return result,(xy,r,live,cr)
+
+def pack_set(job,a):
+    g,y=job; rng=np.random.default_rng(a.packing_seed); candidates=g[g.fate=='alive'].sort_values('sim_id'); rows=[]; snapshots=[]
+    failed=g[g.fate.isin(['overflow','extinct'])].sort_values('sim_id')
+    selected=[]
+    for pool,n in [(candidates,a.packing_sims_per_set),(failed,a.packing_failed_sims_per_set)]:
+        if len(pool) and n: selected.append(pool.iloc[rng.choice(len(pool),size=min(len(pool),n),replace=False)])
+    if not selected:return rows,snapshots
+    for _,s in pd.concat(selected).iterrows():
+        path=Path(s.set_dir)/'final_sims'/f'tiller_data_sim_num_{int(s.sim_id)}.csv'
+        if not path.exists():LOG.warning('No full geometry: %s',path);continue
+        yy=y[y.sim_id==s.sim_id] if not y.empty else pd.DataFrame(); diam=dict(zip(yy.time_step,yy.diameter)) if not yy.empty else {}; diam[int(s.final_t)]=s.diameter
+        wanted=set(a.packing_years)|{int(s.final_t)}; frames=[]
         try:
-            frame = pd.read_csv(path)
-        except Exception as exc:
-            LOGGER.warning("Could not read %s: %s", path, exc)
-            continue
-        for column in FINAL_SUMMARY_COLUMNS:
-            if column not in frame.columns:
-                frame[column] = np.nan
-            frame[column] = numeric(frame[column])
-        frame["summary_file"] = str(path)
-        frames.append(frame)
+            for chunk in pd.read_csv(path,usecols=lambda k:k in {'TimeStep','X','Y','EffectiveFootprintRadius','Radius','Status'},chunksize=100000):
+                chunk=chunk[chunk.TimeStep.isin(wanted)];
+                if not chunk.empty:frames.append(chunk)
+        except (ValueError,OSError,AttributeError) as e:LOG.warning('Geometry unavailable %s: %s',path,e);continue
+        if not frames:continue
+        for t,z in pd.concat(frames).groupby('TimeStep'):
+            metrics,geo=packing_snapshot(z,diam.get(t,np.nan),a.core_fraction,a.grid_size)
+            if not metrics:continue
+            row={k:s[k] for k in KEY}; row.update(sim_id=int(s.sim_id),fate=s.fate,time_step=t,terminal=int(t)==int(s.final_t),**metrics); rows.append(row)
+            # Store only terminal snapshots for representative visual QA.
+            if row['terminal']:snapshots.append((row,geo))
+    return rows,snapshots
 
-    if not frames:
-        return pd.DataFrame()
+def reference(path,kind):
+    if path is None or not path.exists(): return pd.DataFrame()
+    # Curasi et al. (2023), paper DOI 10.1111/nph.18751;
+    # data DOI 10.5281/zenodo.6896732 (pluck and Fig. S3 packing).
+    # Custom --harvest/--packing-reference paths may contain other data;
+    # verify their provenance separately.
+    try:
+        if path.suffix.lower()=='.xlsx':
+            f=pd.read_excel(path,sheet_name='pluck' if kind=='harvest' else 'Tussock Packing')
+        else:f=pd.read_csv(path)
+        f=f.rename(columns={'Avg. Tussock Diameter':'d','# Alive Tillers':'N_alive','# Dead Tillers':'N_dead','diameter':'d','diam':'d','n_alive':'N_alive','n_dead':'N_dead'})
+        if not {'d','N_alive'}.issubset(f):raise ValueError('Expected diameter d (cm) and N_alive columns')
+        out=pd.DataFrame({'diameter':col(f,'d'),'n_alive':col(f,'N_alive'),'dead_mechanical':col(f,'N_dead')}).dropna(subset=['diameter','n_alive'])
+        out=out[(out.diameter>0)&(out.n_alive>=0)]; area=np.pi*(out.diameter/2)**2
+        out['living_density']=out.n_alive/area;out['dead_density']=out.dead_mechanical/area
+        out['living_fraction']=div(out.n_alive,out.n_alive+out.dead_mechanical);out['dataset']=kind
+        out['source_file']=str(path.resolve())
+        return out
+    except Exception as e:LOG.warning('Reference %s: %s',path,e);return pd.DataFrame()
 
-    frame = pd.concat(frames, ignore_index=True)
-    for key, value in metadata.items():
-        frame[key] = value
-    frame = add_unique_sim_key(frame, "summary_file")
+def empirical_residuals(f,ref):
+    rows=[]
+    if ref.empty:return pd.DataFrame()
+    for dataset,g in ref.groupby('dataset'):
+        for metric in ['n_alive','dead_mechanical']:
+            n=col(g,metric); obs=g[n.gt(0)&g.diameter.gt(0)];
+            if len(obs)<3 or obs.diameter.nunique()<2:continue
+            b,intercept=np.polyfit(np.log(obs.diameter),np.log(col(obs,metric)),1)
+            resid=np.log(col(obs,metric))-(intercept+b*np.log(obs.diameter)); sd=float(resid.std(ddof=2));
+            for sk,sim in f[f.fate=='alive'].groupby('set_key'):
+                nn=col(sim,metric);valid=sim.diameter.gt(0)&nn.notna();inside=valid&sim.diameter.between(obs.diameter.min(),obs.diameter.max());positive=inside&nn.gt(0)
+                predicted=np.exp(intercept+b*np.log(sim.loc[inside,'diameter'])); fold=nn[inside]/predicted
+                z=(np.log(nn[positive])-(intercept+b*np.log(sim.loc[positive,'diameter'])))/sd if sd>0 else pd.Series(dtype=float)
+                row={k:sim[k].iloc[0] for k in KEY};row.update(dataset=dataset,metric=metric,reference_n=len(obs),diameter_min_cm=obs.diameter.min(),diameter_max_cm=obs.diameter.max(),power_law_intercept=float(np.exp(intercept)),power_law_exponent=b,reference_log_residual_sd=sd,n_valid=int(valid.sum()),n_in_range=int(inside.sum()),n_zero_in_range=int((inside&nn.eq(0)).sum()),median_observed_to_expected_count=median(fold),median_standardized_log_residual=median(z));rows.append(row)
+    return pd.DataFrame(rows)
 
-    # Mutually exclusive final fate. Overflow takes precedence because an
-    # overflow run normally terminates while still containing living tillers.
-    overflow = np.isfinite(frame["overflow_t"]) & (frame["overflow_t"] >= 0)
-    extinct = (~overflow) & (frame["alive_final"].fillna(0) <= 0)
-    frame["final_fate"] = np.select(
-        [overflow, extinct],
-        ["overflow", "extinct"],
-        default="alive",
-    )
+def save(fig,path,a):
+    path.parent.mkdir(parents=True,exist_ok=True); fig.tight_layout(rect=(0,.12,1,1) if fig.legends else None);fig.savefig(path,dpi=a.plot_dpi,bbox_inches='tight');plt.close(fig)
 
-    frame["establishment_success_rate"] = safe_divide(
-        frame["cumulative_established_births"],
-        frame["cumulative_attempted_daughters"],
-    )
-    frame["turnover_ratio"] = safe_divide(
-        frame["cumulative_deaths"],
-        frame["cumulative_established_births"],
-    )
-    frame["net_recruitment"] = (
-        frame["cumulative_established_births"] - frame["cumulative_deaths"]
-    )
-    frame["births_per_final_alive"] = safe_divide(
-        frame["cumulative_established_births"],
-        frame["alive_final"],
-    )
-    frame["realized_survival_rate_overall"] = safe_divide(
-        frame["cumulative_survivals"],
-        frame["cumulative_survival_evaluations"],
-    )
-    frame["realized_reproduction_rate_overall"] = safe_divide(
-        frame["cumulative_attempted_daughters"],
-        frame["cumulative_reproduction_evaluations"],
-    )
-    frame["realized_establishment_rate_overall"] = safe_divide(
-        frame["cumulative_established_births"],
-        frame["cumulative_establishment_evaluations"],
-    )
-    return frame
+def clean_ax(ax):
+    ax.spines[['top','right']].set_visible(False);ax.grid(alpha=.16)
 
+def short(q):return q.replace('centered_gaussian','Gauss').replace('full_quadratic','Quad').replace('radial_hinge','Hinge').replace('exponential','Exp').replace('logarithmic','Log').replace('linear','Lin').replace('none','None')
 
-def load_all_final_sim_summaries(
-    h_dir: Path,
-    result_files: Sequence[Path],
-    workers: int,
-    progress_every: int,
-) -> pd.DataFrame:
-    loader = partial(load_final_sim_summaries, h_dir)
-    frames = parallel_map_ordered(
-        loader,
-        result_files,
-        workers,
-        "final simulation summaries",
-        progress_every,
-    )
-    frames = [frame for frame in frames if not frame.empty]
-    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+def safe_name(q):return re.sub(r'[^A-Za-z0-9_.-]+','_',q)
 
+def line(ax,g,m):
+    c=m+'_median';l=m+'_q10';h=m+'_q90'
+    if c not in g or not col(g,c).notna().any():return False
+    g=g.sort_values('time_step'); x=col(g,'time_step').to_numpy(float);v=col(g,c).to_numpy(float);lo=col(g,l).to_numpy(float);hi=col(g,h).to_numpy(float)
+    ax.plot(x,v,lw=1.7,color='#246b92');ax.fill_between(x,lo,hi,alpha=.18,color='#246b92');return True
 
-# ---------------------------------------------------------------------------
-# Yearly biological trajectories
-# ---------------------------------------------------------------------------
+def panel(fig,axes,g,metrics):
+    for ax,(m,label) in zip(axes.flat,metrics):
+        if not line(ax,g,m):ax.set_axis_off();continue
+        ax.set_title(label,loc='left',fontsize=10);ax.set_xlabel('Year');clean_ax(ax)
+        if m.endswith('fraction') or m.startswith('core_'):ax.set_ylim(0,1.02)
+    for ax in list(axes.flat)[len(metrics):]:ax.set_axis_off()
+
+PARETO_OBJECTIVES = [
+    'prop_extinct_mean', 'prop_overflow_mean',
+    'diameter_w1_normalized_median_across_sets',
+]
 
 
-def load_yearly_summaries(h_dir: Path, result_file: Path) -> pd.DataFrame:
-    metadata = metadata_from_result_file(h_dir, result_file)
-    yearly_dir = result_file.parent / "final_sims" / "yearly_summaries"
-    if not yearly_dir.is_dir():
-        return pd.DataFrame()
+def add_pareto(summary):
+    """Nondominated sorting across completed mechanisms; all three objectives minimized.
 
-    frames: list[pd.DataFrame] = []
-    for path in sorted(yearly_dir.glob("yearly_summary_*.csv")):
-        try:
-            frame = pd.read_csv(path)
-        except Exception as exc:
-            LOGGER.warning("Could not read %s: %s", path, exc)
-            continue
-        if "sim_id" not in frame.columns:
-            frame["sim_id"] = np.nan
-        if "time_step" not in frame.columns:
-            continue
-        frame["sim_id"] = numeric(frame["sim_id"])
-        frame["time_step"] = numeric(frame["time_step"])
-        for metric in YEARLY_METRICS:
-            if metric not in frame.columns:
-                frame[metric] = np.nan
-            frame[metric] = numeric(frame[metric])
-        frame["yearly_summary_file"] = str(path)
-        frames.append(frame)
-
-    if not frames:
-        return pd.DataFrame()
-
-    frame = pd.concat(frames, ignore_index=True)
-    for key, value in metadata.items():
-        frame[key] = value
-    frame = add_unique_sim_key(frame, "yearly_summary_file")
-    return frame
-
-
-def load_all_yearly_summaries(
-    h_dir: Path,
-    result_files: Sequence[Path],
-    workers: int,
-    progress_every: int,
-) -> pd.DataFrame:
-    loader = partial(load_yearly_summaries, h_dir)
-    frames = parallel_map_ordered(
-        loader,
-        result_files,
-        workers,
-        "yearly simulation summaries",
-        progress_every,
-    )
-    frames = [frame for frame in frames if not frame.empty]
-    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-
-
-def summarize_yearly_by_set(yearly_sim: pd.DataFrame) -> pd.DataFrame:
-    if yearly_sim.empty:
-        return pd.DataFrame()
-    rows: list[dict[str, float | int | str]] = []
-    keys = ["question", "ecotype", "set_id", "set_key", "time_step"]
-    for group_key, group in yearly_sim.groupby(keys, dropna=False):
-        row: dict[str, float | int | str] = dict(zip(keys, group_key))
-        row["n_sims"] = int(group["sim_key"].nunique())
-        for metric in YEARLY_METRICS:
-            values = finite_array(group[metric])
-            row[f"{metric}_mean"] = float(np.mean(values)) if values.size else np.nan
-            row[f"{metric}_median"] = float(np.median(values)) if values.size else np.nan
-            row[f"{metric}_q10"] = q(values, 0.10)
-            row[f"{metric}_q90"] = q(values, 0.90)
-        rows.append(row)
-    return pd.DataFrame(rows).sort_values(["question", "ecotype", "set_id", "time_step"])
-
-
-def summarize_yearly_by_question(yearly_set: pd.DataFrame) -> pd.DataFrame:
-    """Aggregate set medians so each fitted parameter set receives equal weight."""
-    if yearly_set.empty:
-        return pd.DataFrame()
-    rows: list[dict[str, float | int | str]] = []
-    for (question, time_step), group in yearly_set.groupby(["question", "time_step"], dropna=False):
-        row: dict[str, float | int | str] = {
-            "question": str(question),
-            "time_step": float(time_step),
-            "n_sets": int(group["set_key"].nunique()),
-            "n_ecotypes": int(group["ecotype"].nunique()),
-        }
-        for metric in YEARLY_METRICS:
-            source = f"{metric}_median"
-            values = finite_array(group[source]) if source in group.columns else np.array([])
-            row[f"{metric}_mean_across_sets"] = float(np.mean(values)) if values.size else np.nan
-            row[f"{metric}_median_across_sets"] = float(np.median(values)) if values.size else np.nan
-            row[f"{metric}_q10_across_sets"] = q(values, 0.10)
-            row[f"{metric}_q90_across_sets"] = q(values, 0.90)
-        rows.append(row)
-    return pd.DataFrame(rows).sort_values(["question", "time_step"])
-
-
-# ---------------------------------------------------------------------------
-# Optional trajectory targets and per-set scores
-# ---------------------------------------------------------------------------
-
-
-def read_trajectory_targets(path_string: str | None) -> pd.DataFrame:
-    if not path_string:
-        return pd.DataFrame()
-    path = Path(path_string).resolve()
-    if not path.exists():
-        raise FileNotFoundError(f"trajectory target file does not exist: {path}")
-    frame = pd.read_csv(path)
-    if "time_step" not in frame.columns:
-        raise ValueError("trajectory targets CSV must contain time_step")
-    frame["time_step"] = numeric(frame["time_step"])
-    return frame
-
-
-def trajectory_loss_for_set(set_yearly: pd.DataFrame, targets: pd.DataFrame) -> tuple[float, int]:
-    if set_yearly.empty or targets.empty:
-        return np.nan, 0
-    available_metrics = [
-        metric for metric in YEARLY_METRICS
-        if metric in targets.columns and f"{metric}_median" in set_yearly.columns
-    ]
-    if not available_metrics:
-        return np.nan, 0
-
-    merged = targets.merge(set_yearly, on="time_step", how="inner")
-    losses: list[float] = []
-    for metric in available_metrics:
-        observed = numeric(merged[metric])
-        simulated = numeric(merged[f"{metric}_median"])
-        keep = np.isfinite(observed) & np.isfinite(simulated)
-        if not keep.any():
-            continue
-        scale_column = f"{metric}_scale"
-        if scale_column in merged.columns:
-            scales = numeric(merged.loc[keep, scale_column]).to_numpy(dtype=float)
-            fallback = robust_scale(observed[keep])
-            scales = np.where(np.isfinite(scales) & (scales > 0), scales, fallback)
-        else:
-            scales = np.full(int(keep.sum()), robust_scale(observed[keep]), dtype=float)
-        residual = (simulated[keep].to_numpy(dtype=float) - observed[keep].to_numpy(dtype=float)) / scales
-        losses.append(float(np.sqrt(np.mean(residual * residual))))
-    return (float(np.mean(losses)), len(losses)) if losses else (np.nan, 0)
-
-
-def biological_plausibility_for_set(
-    set_yearly: pd.DataFrame,
-    final_group: pd.DataFrame,
-    args: argparse.Namespace,
-) -> dict[str, float | int | str]:
-    """Score weak, literature-informed constraints on tussock development.
-
-    A value of zero means all evaluated quantities fall inside broad prior
-    envelopes. Values around one indicate a moderate violation. Large values
-    identify trajectories that are qualitatively inconsistent with a slowly
-    saturating, continuously turning-over tussock population.
+    Diameter is conditional on successful survivors. Missing diameter fits are
+    not zero and do not enter the median; their count is reported explicitly.
+    Fate proportions give each physical parameter set equal weight. A mechanism
+    with no finite fit or incomplete final fates cannot enter the frontier.
+    Exact ties remain nondominated. No packing or maturation targets are used.
     """
-    output: dict[str, float | int | str] = {
-        component: np.nan for component in BIOLOGICAL_PLAUSIBILITY_COMPONENTS
-    }
-    output.update(
-        {
-            "biological_plausibility_loss": np.nan,
-            "plausibility_components_evaluated": 0,
-            "plausibility_prior_reference": BIOLOGICAL_PRIOR_REFERENCE,
-        }
-    )
-    if set_yearly.empty:
-        output["biological_plausibility_loss"] = 8.0
-        output["plausibility_missing_data_penalty"] = 8.0
-        return output
-
-    frame = set_yearly.sort_values("time_step").copy()
-    time_values = numeric(frame["time_step"]).to_numpy(dtype=float)
-    keep_time = np.isfinite(time_values)
-    frame = frame.loc[keep_time].copy()
-    time_values = time_values[keep_time]
-    if len(frame) < 2:
-        output["biological_plausibility_loss"] = 8.0
-        output["plausibility_missing_data_penalty"] = 8.0
-        return output
-
-    def metric_values(metric: str, statistic: str = "median") -> np.ndarray:
-        column = f"{metric}_{statistic}"
-        if column not in frame.columns:
-            return np.full(len(frame), np.nan, dtype=float)
-        return numeric(frame[column]).to_numpy(dtype=float)
-
-    alive = metric_values("n_alive")
-    diameter = metric_values("diameter")
-    radius = metric_values("radius")
-    if not np.isfinite(radius).any() and np.isfinite(diameter).any():
-        radius = diameter / 2.0
-    # Means are used for sparse annual events so asynchronous stochastic
-    # births/deaths are not erased by a zero median across simulations.
-    established = metric_values("established_daughters", "mean")
-    deaths = metric_values("deaths_this_step", "mean")
-    cumulative_births = metric_values("cumulative_established_births")
-    cumulative_deaths = metric_values("cumulative_deaths")
-
-    finite_alive = alive[np.isfinite(alive) & (alive >= 0)]
-    initial_alive = float(finite_alive[0]) if finite_alive.size else 1.0
-    _, alive_lower, alive_upper = rough_alive_prior_bounds(time_values, initial_alive, args)
-    factor_log = np.log(max(args.prior_alive_envelope_factor, 1.01))
-    alive_penalties: list[float] = []
-    for observed, lower, upper in zip(alive, alive_lower, alive_upper):
-        if not np.isfinite(observed) or observed < 0:
-            continue
-        if observed < lower:
-            alive_penalties.append(capped_square(np.log(lower / max(observed, 0.25)) / factor_log))
-        elif observed > upper:
-            alive_penalties.append(capped_square(np.log(observed / max(upper, 0.25)) / factor_log))
-        else:
-            alive_penalties.append(0.0)
-    output["prior_alive_trajectory_penalty"] = (
-        float(np.mean(alive_penalties)) if alive_penalties else 4.0
-    )
-
-    growth_penalties: list[float] = []
-    for index in range(1, len(alive)):
-        dt = time_values[index] - time_values[index - 1]
-        previous = alive[index - 1]
-        current = alive[index]
-        if dt <= 0 or not np.isfinite(previous) or not np.isfinite(current):
-            continue
-        if previous <= 0 or current <= 0:
-            continue
-        annual_log_growth = np.log(current / previous) / dt
-        growth_penalties.append(
-            upper_penalty(
-                annual_log_growth,
-                args.prior_max_population_growth_rate,
-                max(0.15, 0.30 * args.prior_max_population_growth_rate),
-            )
-        )
-    output["prior_population_growth_penalty"] = (
-        float(np.mean(growth_penalties)) if growth_penalties else 2.0
-    )
-
-    first_time = float(np.nanmin(time_values))
-    final_time = float(np.nanmax(time_values))
-    elapsed = max(0.0, final_time - first_time)
-    young_window_end = first_time + min(10.0, max(3.0, 0.25 * elapsed))
-    young_keep = time_values <= young_window_end
-    young_radius_slope = linear_slope(time_values[young_keep], radius[young_keep])
-    output["prior_young_radius_growth_cm_per_year"] = young_radius_slope
-    output["prior_young_radius_growth_penalty"] = interval_penalty(
-        young_radius_slope,
-        args.prior_young_radius_growth_min,
-        args.prior_young_radius_growth_max,
-        scale=max(
-            args.prior_young_radius_growth_max - args.prior_young_radius_growth_min,
-            0.20,
-        ),
-    )
-
-    mature_penalties: list[float] = []
-    late_relative_alive_growth = np.nan
-    late_radius_slope = np.nan
-    if elapsed >= 0.75 * args.prior_mature_years:
-        late_window_start = max(
-            first_time + 0.75 * elapsed,
-            final_time - max(10.0, 0.20 * elapsed),
-        )
-        late_keep = time_values >= late_window_start
-        alive_late = alive[late_keep]
-        time_late = time_values[late_keep]
-        alive_slope = linear_slope(time_late, alive_late)
-        alive_level = float(np.nanmedian(alive_late)) if np.isfinite(alive_late).any() else np.nan
-        late_relative_alive_growth = (
-            alive_slope / alive_level
-            if np.isfinite(alive_slope) and np.isfinite(alive_level) and alive_level > 0
-            else np.nan
-        )
-        mature_penalties.append(
-            upper_penalty(
-                abs(late_relative_alive_growth),
-                args.prior_mature_relative_growth_max,
-                max(args.prior_mature_relative_growth_max, 0.025),
-            )
-        )
-        late_radius_slope = linear_slope(time_late, radius[late_keep])
-        mature_penalties.append(
-            upper_penalty(
-                abs(late_radius_slope),
-                args.prior_mature_radius_growth_abs_max,
-                max(args.prior_mature_radius_growth_abs_max, 0.05),
-            )
-        )
-    else:
-        mature_penalties.append(0.0)
-    output["prior_late_relative_alive_growth_per_year"] = late_relative_alive_growth
-    output["prior_late_radius_growth_cm_per_year"] = late_radius_slope
-    output["prior_mature_plateau_penalty"] = float(np.mean(mature_penalties))
-
-    final_births = (
-        float(cumulative_births[np.isfinite(cumulative_births)][-1])
-        if np.isfinite(cumulative_births).any()
-        else float(np.nanmedian(numeric(final_group["cumulative_established_births"])))
-    )
-    final_deaths = (
-        float(cumulative_deaths[np.isfinite(cumulative_deaths)][-1])
-        if np.isfinite(cumulative_deaths).any()
-        else float(np.nanmedian(numeric(final_group["cumulative_deaths"])))
-    )
-    turnover_ratio = final_deaths / final_births if final_births > 0 else np.nan
-    output["prior_cumulative_births"] = final_births
-    output["prior_cumulative_deaths"] = final_deaths
-    output["prior_turnover_ratio"] = turnover_ratio
-    turnover_parts = [
-        lower_penalty(final_births, 1.0, 5.0),
-        lower_penalty(final_deaths, 1.0, 5.0),
-        interval_penalty(
-            turnover_ratio,
-            args.prior_turnover_ratio_min,
-            args.prior_turnover_ratio_max,
-            scale=max(args.prior_turnover_ratio_max - args.prior_turnover_ratio_min, 0.5),
-        ),
-    ]
-    output["prior_turnover_penalty"] = float(np.mean(turnover_parts))
-
-    def first_positive_time(values: np.ndarray) -> float:
-        keep = np.isfinite(values) & (values > 0)
-        return float(time_values[np.flatnonzero(keep)[0]]) if keep.any() else np.nan
-
-    first_birth_time = first_positive_time(established)
-    first_death_time = first_positive_time(deaths)
-    output["prior_first_birth_year"] = first_birth_time
-    output["prior_first_death_year"] = first_death_time
-    if np.isfinite(first_birth_time):
-        output["prior_birth_timing_penalty"] = interval_penalty(
-            first_birth_time - first_time,
-            args.prior_first_birth_min_year,
-            args.prior_first_birth_max_year,
-            scale=max(args.prior_first_birth_max_year - args.prior_first_birth_min_year, 3.0),
-        )
-    else:
-        output["prior_birth_timing_penalty"] = 8.0
-    if np.isfinite(first_death_time):
-        output["prior_death_timing_penalty"] = upper_penalty(
-            first_death_time - first_time,
-            args.prior_first_death_max_year,
-            max(4.0, 0.5 * args.prior_first_death_max_year),
-        )
-    else:
-        output["prior_death_timing_penalty"] = 8.0
-
-    activity_parts: list[float] = []
-    active_birth_fraction = float(np.mean(np.isfinite(established) & (established > 0)))
-    active_death_fraction = float(np.mean(np.isfinite(deaths) & (deaths > 0)))
-    output["prior_active_birth_year_fraction"] = active_birth_fraction
-    output["prior_active_death_year_fraction"] = active_death_fraction
-    activity_parts.append(
-        lower_penalty(
-            active_birth_fraction,
-            args.prior_min_active_event_year_fraction,
-            max(args.prior_min_active_event_year_fraction, 0.05),
-        )
-    )
-    activity_parts.append(
-        lower_penalty(
-            active_death_fraction,
-            args.prior_min_active_event_year_fraction,
-            max(args.prior_min_active_event_year_fraction, 0.05),
-        )
-    )
-    for values, name in ((established, "birth"), (deaths, "death")):
-        positive = values[np.isfinite(values) & (values > 0)]
-        concentration = float(np.max(positive) / np.sum(positive)) if positive.size and np.sum(positive) > 0 else 1.0
-        output[f"prior_max_single_year_{name}_fraction"] = concentration
-        activity_parts.append(
-            upper_penalty(
-                concentration,
-                args.prior_max_single_year_event_fraction,
-                max(0.10, 1.0 - args.prior_max_single_year_event_fraction),
-            )
-        )
-    output["prior_demographic_activity_penalty"] = float(np.mean(activity_parts))
-
-    component_weights = {
-        "prior_alive_trajectory_penalty": 2.0,
-        "prior_population_growth_penalty": 1.0,
-        "prior_young_radius_growth_penalty": 1.0,
-        "prior_mature_plateau_penalty": 1.5,
-        "prior_turnover_penalty": 1.5,
-        "prior_birth_timing_penalty": 0.75,
-        "prior_death_timing_penalty": 0.75,
-        "prior_demographic_activity_penalty": 1.0,
-    }
-    weighted_sum = 0.0
-    total_weight = 0.0
-    evaluated = 0
-    for component, weight in component_weights.items():
-        value = float(output[component])
-        if np.isfinite(value):
-            weighted_sum += weight * value
-            total_weight += weight
-            evaluated += 1
-    output["biological_plausibility_loss"] = weighted_sum / total_weight if total_weight else 8.0
-    output["plausibility_components_evaluated"] = evaluated
-    return output
+    out=summary.copy()
+    x=out[PARETO_OBJECTIVES].to_numpy(dtype=float)
+    eligible=np.isfinite(x).all(axis=1) & out.prop_incomplete_mean.eq(0).to_numpy()
+    out['pareto_eligible']=eligible
+    out['pareto_exclusion_reason']=np.where(out.prop_incomplete_mean.gt(0), 'incomplete endpoints', np.where(~np.isfinite(x).all(axis=1), 'missing fate or survivor diameter fit', ''))
+    out['pareto_layer']=pd.Series(pd.NA,index=out.index,dtype='Int64')
+    out['pareto_dominated_by']=pd.Series(pd.NA,index=out.index,dtype='Int64')
+    ix=np.flatnonzero(eligible)
+    if len(ix):
+        v=x[ix]
+        # dominates[i,j]: candidate i is no worse in every objective and
+        # strictly better in at least one. Compare in 3-D, not the 2-D plot.
+        dominates=(v[:,None,:]<=v[None,:,:]).all(axis=2)&(v[:,None,:]<v[None,:,:]).any(axis=2)
+        out.loc[out.index[ix],'pareto_dominated_by']=dominates.sum(axis=0)
+        remaining=np.ones(len(ix),dtype=bool); layer=1
+        while remaining.any():
+            current=np.flatnonzero(remaining)
+            front=current[~dominates[np.ix_(current,current)].any(axis=0)]
+            out.loc[out.index[ix[front]],'pareto_layer']=layer
+            remaining[front]=False; layer+=1
+    out['pareto_optimal']=out.pareto_layer.eq(1).fillna(False).astype(bool)
+    return out
 
 
-def biological_prior_configuration(args: argparse.Namespace) -> pd.DataFrame:
-    rows = [
-        ("adult_alive_min", args.prior_adult_alive_min, "tillers", "soft mature-tussock lower bound"),
-        ("adult_alive_max", args.prior_adult_alive_max, "tillers", "adult tussocks commonly reported at several hundred tillers"),
-        ("population_growth_rate", args.prior_population_growth_rate, "yr^-1", "center of rough logistic trajectory"),
-        ("max_population_growth_rate", args.prior_max_population_growth_rate, "yr^-1", "published broad demographic upper range"),
-        ("alive_envelope_factor", args.prior_alive_envelope_factor, "fold", "multiplicative uncertainty around rough trajectory"),
-        ("mature_years", args.prior_mature_years, "years", "growth expected to approach an asymptote within several decades"),
-        ("young_radius_growth_min", args.prior_young_radius_growth_min, "cm yr^-1", "broad lower young-tussock radius-growth bound"),
-        ("young_radius_growth_max", args.prior_young_radius_growth_max, "cm yr^-1", "broad upper young-tussock radius-growth bound"),
-        ("mature_relative_growth_max", args.prior_mature_relative_growth_max, "yr^-1", "late live-tiller trajectory should be nearly flat"),
-        ("mature_radius_growth_abs_max", args.prior_mature_radius_growth_abs_max, "cm yr^-1", "late radius should be nearly flat"),
-        ("first_birth_min_year", args.prior_first_birth_min_year, "years", "weak lower timing bound"),
-        ("first_birth_max_year", args.prior_first_birth_max_year, "years", "observed daughter production peaks near tiller age four; broad bound used"),
-        ("first_death_max_year", args.prior_first_death_max_year, "years", "individual tillers are relatively short lived"),
-        ("turnover_ratio_min", args.prior_turnover_ratio_min, "deaths/birth", "persistent tussocks require mortality and replacement"),
-        ("turnover_ratio_max", args.prior_turnover_ratio_max, "deaths/birth", "broad upper turnover bound"),
-        ("min_active_event_year_fraction", args.prior_min_active_event_year_fraction, "fraction", "births and deaths should recur rather than occur once"),
-        ("max_single_year_event_fraction", args.prior_max_single_year_event_fraction, "fraction", "limits one-year demographic pulses"),
-        ("plausibility_score_weight", args.weight_plausibility, "score weight", "contribution to total set score"),
-        ("max_plausibility_loss", args.max_plausibility_loss, "loss", "default soft biological gate"),
-    ]
-    frame = pd.DataFrame(rows, columns=["prior", "value", "units", "interpretation"])
-    frame["reference_note"] = BIOLOGICAL_PRIOR_REFERENCE
-    return frame
+def plot_pareto(a,summary,path,title):
+    """Two projections of the same 3-objective frontier, not 2-D frontiers."""
+    g=summary[summary.pareto_eligible].copy()
+    if g.empty:
+        LOG.warning('Pareto plot skipped: no mechanisms with finite fit and complete fates')
+        return
+    front=g[g.pareto_optimal].sort_values('rank')
+    fig,axs=plt.subplots(1,2,figsize=(12,5.5))
+    y=g[PARETO_OBJECTIVES[2]]
+    for ax,xcol,other,label in [(axs[0],PARETO_OBJECTIVES[0],PARETO_OBJECTIVES[1],'Extinction'),(axs[1],PARETO_OBJECTIVES[1],PARETO_OBJECTIVES[0],'Overflow')]:
+        # Both projections show the third objective through marker area.
+        ax.scatter(g[xcol]*100,y,s=35+220*g[other],c='#a1aab3',alpha=.65,label='Other eligible',clip_on=False)
+        ax.scatter(front[xcol]*100,front[PARETO_OBJECTIVES[2]],s=35+220*front[other],c='#287d5a',edgecolors='#174b36',linewidths=1.1,label='Pareto front',clip_on=False)
+        # Numbered rank labels cross-reference the shortlist CSV and avoid
+        # long functional-form labels obscuring the scatter.
+        for i,(_,r) in enumerate(front.iterrows()):
+            ax.annotate(str(int(r['rank'])),(r[xcol]*100,r[PARETO_OBJECTIVES[2]]),xytext=(5,5+5*(i%3)),textcoords='offset points',fontsize=8,color='#174b36')
+        ax.set(xlabel=f'Mean {label.lower()} (%)',ylabel='Median normalized survivor diameter W1')
+        ax.set_xlim(0,max(5,107*float(g[xcol].max())))
+        clean_ax(ax)
+    axs[0].legend(loc='best',fontsize=8)
+    # For small frontiers, print functional-form names directly in the figure.
+    names='  |  '.join(f'{int(r["rank"])}: {short(r.question)}' for _,r in front.head(8).iterrows())
+    if len(front)>8:names+=f'  |  +{len(front)-8} more (see CSV)'
+    names+=f'  |  {len(summary)-len(g)} excluded (missing fit/incomplete fates; see CSV)'
+    import textwrap
+    fig.suptitle(title+' | three-objective Pareto screening\nLower is better; size = other fate fraction; labels = existing score rank',fontsize=12)
+    fig.text(.5,.01,'\n'.join(textwrap.wrap(names,110)),ha='center',va='bottom',fontsize=8)
+    fig.tight_layout(rect=(0,.10,1,.90));path.parent.mkdir(parents=True,exist_ok=True)
+    fig.savefig(path,dpi=a.plot_dpi,bbox_inches='tight');plt.close(fig)
 
 
-def aggregate_metric_statistics(row: dict[str, float | int | str], prefix: str, values: Iterable[float]) -> None:
-    arr = finite_array(values)
-    row[f"{prefix}_mean"] = float(np.mean(arr)) if arr.size else np.nan
-    row[f"{prefix}_sd"] = float(np.std(arr, ddof=1)) if arr.size > 1 else (0.0 if arr.size else np.nan)
-    row[f"{prefix}_median"] = float(np.median(arr)) if arr.size else np.nan
-    row[f"{prefix}_q10"] = q(arr, 0.10)
-    row[f"{prefix}_q90"] = q(arr, 0.90)
-    row[f"{prefix}_min"] = float(np.min(arr)) if arr.size else np.nan
-    row[f"{prefix}_max"] = float(np.max(arr)) if arr.size else np.nan
+def make_plots(a,summary,sets,f,yq,pack,ref,snapshots,history,obs_by):
+    out=a.out_dir/'plots'; title=a.title or a.h_dir.name
+    order=summary.question.tolist(); chosen=[q for q in order if q in a.questions] if a.questions else order[:a.top_n] if a.top_n>0 else order
+    plot_pareto(a,summary,out/'pareto_fate_vs_diameter.png',title)
+    # One overview for all mechanisms; no illegible 49-line overlays.
+    fig,ax=plt.subplots(figsize=(9,max(3.5,.31*len(order)+1.6)));base=np.zeros(len(order));pos=np.arange(len(order))
+    for fate,color in zip(FATES,COLORS):
+        v=summary['prop_'+fate+'_mean'].to_numpy(float);ax.barh(pos,v,left=base,label=fate,color=color);base+=v
+    ax.set_yticks(pos,labels=[short(q) for q in order]);ax.invert_yaxis();ax.set_xlim(0,1);ax.set_xlabel('Mean fraction across parameter sets');ax.set_title(title+' | final simulation fates');ax.legend(ncol=4,loc='lower center',bbox_to_anchor=(.5,1.01));save(fig,out/'01_fates.png',a)
+    metrics=[('diameter_w1_cm','Survivor diameter W1 (cm)'),('best_training_loss','Best training loss'),('radial_growth_0_25_cm_yr','Radial growth 0–25 yr'),('radial_growth_25_50_cm_yr','Radial growth 25–50 yr'),('radial_growth_50_100_cm_yr','Radial growth 50–100 yr'),('radial_growth_100_200_cm_yr','Radial growth 100–200 yr')]
+    metrics=[(m,l) for m,l in metrics if col(sets,m).notna().any()]
+    if metrics:
+        fig,axes=plt.subplots(1,len(metrics),figsize=(3.1*len(metrics)+2,max(4,.32*len(order)+1.5)),sharey=True,squeeze=False)
+        for ax,(m,label) in zip(axes.flat,metrics):
+            for i,q in enumerate(order):
+                v=finite(col(sets[sets.question==q],m));
+                if len(v):ax.scatter(v,np.full(len(v),i),s=9,alpha=.35,color='#246b92');ax.plot(np.median(v),i,'|',color='black',ms=10)
+            ax.set_title(label,fontsize=9);clean_ax(ax)
+            if m.startswith('radial'):ax.axvline(0,color='grey',lw=.8)
+        axes[0,0].set_yticks(pos,labels=[short(q) for q in order]);axes[0,0].invert_yaxis();fig.suptitle(title+' | fit and age-specific growth');save(fig,out/'02_fit_and_growth.png',a)
+    if not yq.empty:
+        specs=[('diameter','Diameter (cm)'),('n_alive','Living tillers'),('dead_mechanical','Mechanical dead tillers'),('living_density','Living density (cm⁻²)'),('living_fraction','Living fraction'),('diameter_growth_10yr','10-year radial growth (cm/year)')]
+        fig,axs=plt.subplots(2,3,figsize=(12,7));handles={}
+        for ax,(m,label) in zip(axs.flat,specs):
+            for i,q in enumerate(chosen):
+                g=yq[yq.question==q].sort_values('time_step');c=m+'_median'
+                if c not in g or not col(g,c).notna().any():continue
+                ln=ax.plot(g.time_step,col(g,c),label=short(q),color=plt.get_cmap('tab20')(i%20),lw=1.5)[0];handles[q]=ln
+            if not ax.has_data():ax.set_axis_off();continue
+            ax.set(title=label,xlabel='Year');clean_ax(ax)
+        if handles:
+            fig.legend(list(handles.values()),[short(q) for q in handles],loc='lower center',ncol=min(4,len(handles)),fontsize=8);fig.suptitle(title+' | survivor development comparison');fig.subplots_adjust(bottom=.17);save(fig,out/'03_development_comparison.png',a)
+        else:plt.close(fig)
+    if not pack.empty:
+        terminal=pack[pack.terminal]; specs=[('core_void','Core void fraction'),('core_multiple','Core multiple coverage'),('contact_overlap_mean','Relative contact overlap'),('excess_mm2_per_tiller','Excess overlap (mm²/tiller)')]
+        fig,axs=plt.subplots(1,4,figsize=(13,max(4,.35*len(order)+1.6)),sharey=True)
+        for ax,(m,label) in zip(axs,specs):
+            for i,q in enumerate(order):
+                for fate,color in zip(FATES,COLORS):
+                    v=finite(col(terminal[(terminal.question==q)&(terminal.fate==fate)],m));
+                    if len(v):ax.scatter(v,np.full(len(v),i),s=17,alpha=.55,color=color);ax.plot(np.median(v),i,'|',color=color,ms=11)
+            ax.set_title(label,fontsize=9);clean_ax(ax)
+        axs[0].set_yticks(pos,labels=[short(q) for q in order]);axs[0].invert_yaxis();fig.suptitle(title+' | terminal packing (sampled; failures at earlier ages)\nGreen: completed survivors; red: extinct; orange: overflow');save(fig,out/'04_terminal_packing.png',a)
+    # Separate trajectory panels per mechanism, survivor-conditioned (fates are shown separately).
+    for q in chosen:
+        gg=yq[yq.question==q] if not yq.empty else pd.DataFrame(); qdir=out/'mechanisms'/safe_name(q)
+        if not gg.empty:
+            metrics=[(m,TRAJ[m]) for m in ['diameter','n_alive','dead_mechanical','living_density','dead_density','living_fraction','births','deaths','diameter_growth_10yr'] if m+'_median' in gg and col(gg,m+'_median').notna().any()]
+            if metrics:
+                fig,axs=plt.subplots(int(np.ceil(len(metrics)/3)),3,figsize=(12,3.1*np.ceil(len(metrics)/3)),squeeze=False)
+                panel(fig,axs,gg,metrics);fig.suptitle(short(q)+' | surviving trajectories\nMedian set; 10–90% across physical sets');save(fig,qdir/'development.png',a)
+        ss=sets[sets.question==q];ff=f[(f.question==q)&(f.fate=='alive')]
+        if not ff.empty:
+            fig,axes=plt.subplots(2,2,figsize=(10,7));
+            for ax,m,label in zip(axes.flat,['n_alive','living_density','dead_mechanical','living_fraction'],['Living count','Living tillers / cm²','Dead count (mechanically active)','Living fraction']):
+                for k,g in ref.groupby('dataset') if not ref.empty else []:
+                    v=col(g,m);keep=v.notna()&g.diameter.gt(0)
+                    if keep.any():ax.scatter(g.loc[keep,'diameter'],v[keep],marker='x',s=35,label='Field: '+k)
+                v=col(ff,m);keep=v.notna()&ff.diameter.gt(0);ax.scatter(ff.loc[keep,'diameter'],v[keep],s=12,alpha=.3,color='#246b92',label='Simulated survivors');ax.set(xlabel='Diameter (cm)',ylabel=label);clean_ax(ax)
+                if m=='living_fraction':ax.set_ylim(0,1.02)
+                if ax.has_data():ax.legend(fontsize=7)
+                else:ax.set_axis_off()
+            fig.suptitle(short(q)+' | terminal architecture (field dead counts are not retirement-calibrated)');save(fig,qdir/'empirical_architecture.png',a)
+            obs=np.concatenate([obs_by[k] for k in ss.set_key]) if len(ss) else np.array([])
+            if len(obs) and ff.diameter.notna().any():
+                fig,ax=plt.subplots(figsize=(6,4))
+                for v,label in [(obs,'Training diameters (pooled)'),(finite(ff.diameter),'Surviving simulations')]:
+                    v=np.sort(v);ax.step(v,np.arange(1,len(v)+1)/len(v),where='post',label=label)
+                ax.set(xlabel='Diameter (cm)',ylabel='Empirical CDF',title=short(q)+' | diameter fit');ax.legend();clean_ax(ax);save(fig,qdir/'diameter_ecdf.png',a)
+        if not pack.empty:
+            pg=pack[(pack.question==q)&(pack.fate=='alive')];
+            if not pg.empty:
+                pg=stats_by(pg, ['set_key','time_step'],list(PACK)); pg=stats_by(pg,['time_step'],[m+'_median' for m in PACK]);pg=pg.rename(columns={m+'_median_'+s:m+'_'+s for m in PACK for s in ['median','q10','q90','n']})
+                fig,axs=plt.subplots(3,3,figsize=(12,9),squeeze=False);panel(fig,axs,pg,list(PACK.items()));fig.suptitle(short(q)+' | coordinate-based packing (sampled survivors)');save(fig,qdir/'packing.png',a)
+                choices=[(r,z) for r,z in snapshots if r['question']==q and r['fate']=='alive']
+                if choices:
+                    target=median([r['core_void'] for r,z in choices]);r,z=min(choices,key=lambda rz:abs(rz[0]['core_void']-target));xy,rad,live,cr=z
+                    fig,ax=plt.subplots(figsize=(6,6))
+                    for mask,color in [(~live,'#b9a086'),(live,'#318356')]:
+                        patches=[Circle(pos,rr) for pos,rr in zip(xy[mask],rad[mask])];ax.add_collection(PatchCollection(patches,facecolor=color,edgecolor='none',alpha=.65))
+                    ax.add_patch(Circle((0,0),cr,fill=False,ls='--',lw=1.1,color='black'));ax.autoscale_view();ax.set_aspect('equal');ax.set(xlabel='X (cm), centered',ylabel='Y (cm), centered',title=f'{short(q)} | year {r["time_step"]}\n{r["set_id"]}, sim {r["sim_id"]}; core void {r["core_void"]:.1%}')
+                    save(fig,qdir/'representative_packing.png',a)
+    for q in chosen:
+        for fate in ['overflow','extinct']:
+            options=[(r,z) for r,z in snapshots if r['question']==q and r['fate']==fate]
+            if not options:continue
+            target=median([r['core_void'] for r,z in options]);r,z=min(options,key=lambda rz:abs(rz[0]['core_void']-target));xy,rad,live,cr=z
+            fig,ax=plt.subplots(figsize=(6,6))
+            for mask,color in [(~live,'#b9a086'),(live,'#318356')]:
+                ax.add_collection(PatchCollection([Circle(pos,rr) for pos,rr in zip(xy[mask],rad[mask])],facecolor=color,edgecolor='none',alpha=.65))
+            ax.add_patch(Circle((0,0),cr,fill=False,ls='--',color='black'));ax.autoscale_view();ax.set_aspect('equal');ax.set(xlabel='X (cm), centered',ylabel='Y (cm), centered',title=f'{short(q)} | {fate} at terminal year {r["time_step"]}\n{r["set_id"]}, sim {r["sim_id"]}')
+            save(fig,out/'mechanisms'/safe_name(q)/f'representative_{fate}.png',a)
+    if not history.empty:
+        fig,ax=plt.subplots(figsize=(8,5));
+        for q in chosen:
+            h=history[history.question==q];
+            if h.empty:continue
+            z=h.groupby('iteration').best_loss.median();ax.plot(z.index,z.values,label=short(q))
+        if ax.has_data():ax.set(xlabel='Evaluation',ylabel='Median best-so-far training loss',title=title+' | optimizer convergence');ax.legend(fontsize=7);clean_ax(ax);save(fig,out/'05_optimizer_convergence.png',a)
+        else:plt.close(fig)
 
-
-def build_set_metrics(
-    final_sim: pd.DataFrame,
-    yearly_set: pd.DataFrame,
-    result_files: Sequence[Path],
-    h_dir: Path,
-    args: argparse.Namespace,
-    trajectory_targets: pd.DataFrame,
-) -> pd.DataFrame:
-    if final_sim.empty:
-        return pd.DataFrame()
-
-    files_by_set: dict[str, list[Path]] = {}
-    for path in result_files:
-        metadata = metadata_from_result_file(h_dir, path)
-        files_by_set.setdefault(metadata["set_key"], []).append(path)
-
-    final_groups = [
-        (str(set_key), group)
-        for set_key, group in final_sim.groupby("set_key", dropna=False, sort=False)
-    ]
-    yearly_by_set = (
-        {
-            str(set_key): group
-            for set_key, group in yearly_set.groupby("set_key", dropna=False, sort=False)
-        }
-        if not yearly_set.empty
-        else {}
-    )
-
-    training_jobs: list[tuple[str, list[Path], str]] = []
-    for set_key, group in final_groups:
-        first = group.iloc[0]
-        physical_set_dirs = sorted(
-            {path.parent for path in files_by_set.get(set_key, [])},
-            key=lambda path: str(path),
-        )
-        training_jobs.append(
-            (set_key, physical_set_dirs, str(first["ecotype"]))
-        )
-
-    def load_training_job(job: tuple[str, list[Path], str]) -> tuple[str, np.ndarray]:
-        set_key, set_dirs, ecotype = job
-        arrays = [read_training_diameters(set_dir, ecotype) for set_dir in set_dirs]
-        arrays = [array for array in arrays if array.size]
-        pooled = np.concatenate(arrays) if arrays else np.array([], dtype=float)
-        return set_key, pooled
-
-    loaded_training = parallel_map_ordered(
-        load_training_job,
-        training_jobs,
-        args.workers,
-        "training diameter files",
-        args.progress_every,
-    )
-    training_by_set = dict(loaded_training)
-
-    rows: list[dict[str, float | int | bool | str]] = []
-    total_sets = len(final_groups)
-    for set_index, (set_key, group) in enumerate(final_groups, start=1):
-        first = group.iloc[0]
-        n_sim = int(len(group))
-        fate_counts = group["final_fate"].value_counts()
-        n_alive = int(fate_counts.get("alive", 0))
-        n_extinct = int(fate_counts.get("extinct", 0))
-        n_overflow = int(fate_counts.get("overflow", 0))
-
-        physical_files = files_by_set.get(set_key, [])
-        physical_set_dirs = sorted(
-            {path.parent for path in physical_files},
-            key=lambda path: str(path),
-        )
-        resample_batches = sorted(
-            {
-                metadata_from_result_file(h_dir, path)["resample_batch"]
-                for path in physical_files
-            }
-        )
-        training_diameters = training_by_set.get(
-            set_key,
-            np.array([], dtype=float),
-        )
-        eligible_diameters = finite_array(
-            group.loc[group["final_fate"] == "alive", "final_diameter"]
-        )
-        diameter_w1 = wasserstein_distance_1d(training_diameters, eligible_diameters)
-        diameter_scale = robust_scale(training_diameters)
-        diameter_w1_normalized = diameter_w1 / diameter_scale if np.isfinite(diameter_w1) else np.nan
-
-        row: dict[str, float | int | bool | str] = {
-            "question": str(first["question"]),
-            "ecotype": str(first["ecotype"]),
-            "set_id": str(first["set_id"]),
-            "set_key": set_key,
-            "n_resample_batches": len(resample_batches),
-            "resample_batches": ",".join(resample_batches),
-            "set_dir": str(physical_set_dirs[0]) if physical_set_dirs else str(first["set_dir"]),
-            "set_dirs": ";".join(str(path) for path in physical_set_dirs),
-            "final_population_result_file": str(physical_files[0]) if physical_files else "",
-            "final_population_result_files": ";".join(str(path) for path in physical_files),
-            "n_sims": n_sim,
-            "n_alive": n_alive,
-            "n_extinct": n_extinct,
-            "n_overflow": n_overflow,
-            "prop_alive": n_alive / n_sim if n_sim else np.nan,
-            "prop_extinct": n_extinct / n_sim if n_sim else np.nan,
-            "prop_overflow": n_overflow / n_sim if n_sim else np.nan,
-            "n_training_diameters": int(training_diameters.size),
-            "n_alive_diameters": int(eligible_diameters.size),
-            "diameter_wasserstein_1d": diameter_w1,
-            "diameter_training_scale": diameter_scale,
-            "diameter_wasserstein_normalized": diameter_w1_normalized,
-        }
-
-        for metric in FINAL_DISTRIBUTION_METRICS:
-            aggregate_metric_statistics(row, metric, group[metric])
-
-        set_trajectory = yearly_by_set.get(set_key, pd.DataFrame())
-        trajectory_loss, n_target_metrics = trajectory_loss_for_set(set_trajectory, trajectory_targets)
-        row["trajectory_loss"] = trajectory_loss
-        row["n_trajectory_target_metrics"] = n_target_metrics
-
-        plausibility = biological_plausibility_for_set(
-            set_trajectory,
-            group,
-            args,
-        )
-        row.update(plausibility)
-
-        passes_gate = True
-        if args.min_alive is not None:
-            passes_gate &= bool(row["prop_alive"] >= args.min_alive)
-        if args.max_extinct is not None:
-            passes_gate &= bool(row["prop_extinct"] <= args.max_extinct)
-        if args.max_overflow is not None:
-            passes_gate &= bool(row["prop_overflow"] <= args.max_overflow)
-        if (
-            not args.disable_plausibility_score
-            and args.max_plausibility_loss >= 0
-            and np.isfinite(float(row["biological_plausibility_loss"]))
-        ):
-            passes_gate &= bool(
-                float(row["biological_plausibility_loss"])
-                <= args.max_plausibility_loss
-            )
-        row["passes_biological_gate"] = passes_gate
-
-        diameter_component = (
-            float(diameter_w1_normalized)
-            if np.isfinite(diameter_w1_normalized)
-            else float(args.missing_diameter_penalty)
-        )
-        trajectory_component = float(trajectory_loss) if np.isfinite(trajectory_loss) else 0.0
-        plausibility_component = (
-            0.0
-            if args.disable_plausibility_score
-            else float(row["biological_plausibility_loss"])
-        )
-        row["score_diameter_component"] = args.weight_diameter * diameter_component
-        row["score_extinction_component"] = args.weight_extinct * float(row["prop_extinct"])
-        row["score_overflow_component"] = args.weight_overflow * float(row["prop_overflow"])
-        row["score_trajectory_component"] = args.weight_trajectory * trajectory_component
-        row["score_plausibility_component"] = args.weight_plausibility * plausibility_component
-        row["set_total_score"] = (
-            row["score_diameter_component"]
-            + row["score_extinction_component"]
-            + row["score_overflow_component"]
-            + row["score_trajectory_component"]
-            + row["score_plausibility_component"]
-        )
+def main():
+    a=args_parse();a.h_dir=a.h_dir.resolve();a.out_dir=a.out_dir or a.h_dir/('higher_level_comparison_'+(a.ecotype or 'all_ecotypes')+'_v3');a.out_dir.mkdir(parents=True,exist_ok=True)
+    if a.grid_size<20 or not 0<a.core_fraction<=1 or a.packing_sims_per_set<0 or a.packing_failed_sims_per_set<0 or a.top_n<0:raise ValueError('Invalid packing/plot options')
+    logging.basicConfig(level=getattr(logging,a.log_level.upper()),format='%(asctime)s %(levelname)s %(message)s',handlers=[logging.StreamHandler(),logging.FileHandler(a.log_file or a.out_dir/'higher_level_comparison.log',mode='w')])
+    jobs=list(discover(a));LOG.info('Found %d physical sets',len(jobs));workers=a.workers or min(8,(__import__('os').cpu_count() or 1));
+    def write(df,name):
+        path=a.out_dir/(name+'.csv');tmp=path.with_suffix('.tmp');df.to_csv(tmp,index=False);tmp.replace(path)
+    with ProcessPoolExecutor(max_workers=max(1,workers)) as pool:
+        results=[]
+        for i,res in enumerate(pool.map(partial(load_set_with_metrics,a=a),jobs),1):
+            results.append(res)
+            if i%max(1,a.progress_every)==0 or i==len(jobs):LOG.info('Loaded and calculated metrics for %d/%d sets',i,len(jobs))
+    f=concat([r[0] for r in results]);y=concat([r[1] for r in results]);h=concat([r[2] for r in results]);inventory=pd.DataFrame([r[3] for r in results]);obs_by={r[3]['set_key']:r[4] for r in results};write(inventory,'input_inventory')
+    if f.empty:raise SystemExit('No completed final simulation sets; see input_inventory.csv. Check --years and completion files.')
+    # Same physical set gets one vote even if batches reuse set_001.
+    sets=concat([r[5] for r in results]).sort_values('set_key').reset_index(drop=True)
+    rows=[]
+    for q,g in sets.groupby('question'):
+        row={'question':q,'n_sets':len(g),'n_sims':int(g.n_sims.sum()),'n_survivors':int(g.n_survivors.sum()),'accepted_set_fraction':g.passes_gate.mean()}
+        for fate in FATES:row['prop_'+fate+'_mean']=g['prop_'+fate].mean()
+        scores=col(g,'comparison_score'); row['n_sets_with_diameter_fit']=int(g.diameter_fit_available.sum());row['score_median']=median(scores);row['score_q90']=scores.quantile(.9);row['robust_score']=row['score_median']+a.q90_weight*row['score_q90']
+        for m in ['diameter_w1_cm','diameter_w1_normalized','best_training_loss','living_density_median','dead_density_median','living_fraction_median']:row[m+'_median_across_sets']=median(col(g,m))
         rows.append(row)
-
-        if set_index % max(1, args.progress_every) == 0 or set_index == total_sets:
-            LOGGER.info("parameter-set metrics: %d/%d complete", set_index, total_sets)
-
-    return pd.DataFrame(rows).sort_values(["question", "ecotype", "set_id"]).reset_index(drop=True)
-
-
-# ---------------------------------------------------------------------------
-# Question-level summaries, bootstrap CIs, and Pareto front
-# ---------------------------------------------------------------------------
-
-
-def hierarchical_fate_bootstrap(
-    subset: pd.DataFrame,
-    reps: int,
-    seed: int,
-) -> dict[str, float]:
-    if subset.empty or reps <= 0:
-        return {}
-
-    fate_order = ("alive", "extinct", "overflow")
-    set_sizes: list[int] = []
-    set_probabilities: list[np.ndarray] = []
-    for _, group in subset.groupby("set_key", dropna=False, sort=False):
-        counts = (
-            group["final_fate"]
-            .value_counts()
-            .reindex(fate_order, fill_value=0)
-            .to_numpy(dtype=int)
-        )
-        n = int(counts.sum())
-        if n > 0:
-            set_sizes.append(n)
-            set_probabilities.append(counts / n)
-
-    n_sets = len(set_sizes)
-    if n_sets == 0:
-        return {}
-
-    rng = np.random.default_rng(seed)
-    set_sizes_array = np.asarray(set_sizes, dtype=int)
-    set_probabilities_array = np.asarray(set_probabilities, dtype=float)
-    bootstrap_values = np.empty((reps, len(fate_order)), dtype=float)
-    set_selection_probability = np.full(n_sets, 1.0 / n_sets, dtype=float)
-
-    for replicate in range(reps):
-        selected_copies = rng.multinomial(n_sets, set_selection_probability)
-        total_counts = np.zeros(len(fate_order), dtype=np.int64)
-        total_samples = 0
-        for set_index, copies in enumerate(selected_copies):
-            if copies == 0:
-                continue
-            draws = int(copies * set_sizes_array[set_index])
-            total_counts += rng.multinomial(
-                draws,
-                set_probabilities_array[set_index],
-            )
-            total_samples += draws
-        bootstrap_values[replicate] = total_counts / total_samples
-
-    output: dict[str, float] = {}
-    for fate_index, fate in enumerate(fate_order):
-        output[f"prop_{fate}_bootstrap_low"] = float(
-            np.quantile(bootstrap_values[:, fate_index], 0.025)
-        )
-        output[f"prop_{fate}_bootstrap_high"] = float(
-            np.quantile(bootstrap_values[:, fate_index], 0.975)
-        )
-    return output
-
-
-def summarize_questions(
-    set_metrics: pd.DataFrame,
-    final_sim: pd.DataFrame,
-    args: argparse.Namespace,
-) -> pd.DataFrame:
-    if set_metrics.empty:
-        return pd.DataFrame()
-
-    rows: list[dict[str, float | int | bool | str]] = []
-    final_by_question = {
-        str(question): group
-        for question, group in final_sim.groupby("question", dropna=False, sort=False)
-    }
-    question_groups = list(set_metrics.groupby("question", dropna=False, sort=False))
-    for question_index, (question, group) in enumerate(question_groups):
-        sim_group = final_by_question.get(str(question), pd.DataFrame())
-        fate_counts = sim_group["final_fate"].value_counts()
-        n_sims = int(len(sim_group))
-
-        scores = finite_array(group["set_total_score"])
-        accepted = group["passes_biological_gate"].astype(bool)
-        row: dict[str, float | int | bool | str] = {
-            "question": str(question),
-            "n_sets": int(group["set_key"].nunique()),
-            "n_ecotypes": int(group["ecotype"].nunique()),
-            "ecotypes": ",".join(sorted(group["ecotype"].dropna().astype(str).unique())),
-            "n_sims_pooled": n_sims,
-            "n_alive_pooled": int(fate_counts.get("alive", 0)),
-            "n_extinct_pooled": int(fate_counts.get("extinct", 0)),
-            "n_overflow_pooled": int(fate_counts.get("overflow", 0)),
-            "prop_alive_pooled": float((sim_group["final_fate"] == "alive").mean()) if n_sims else np.nan,
-            "prop_extinct_pooled": float((sim_group["final_fate"] == "extinct").mean()) if n_sims else np.nan,
-            "prop_overflow_pooled": float((sim_group["final_fate"] == "overflow").mean()) if n_sims else np.nan,
-            "accepted_sets": int(accepted.sum()),
-            "accepted_set_fraction": float(accepted.mean()) if len(accepted) else np.nan,
-            "set_score_median": float(np.median(scores)) if scores.size else np.nan,
-            "set_score_q10": q(scores, 0.10),
-            "set_score_q90": q(scores, 0.90),
-        }
-        row["robust_question_score"] = (
-            row["set_score_median"] + args.q90_weight * row["set_score_q90"]
-            if np.isfinite(row["set_score_median"]) and np.isfinite(row["set_score_q90"])
-            else np.nan
-        )
-
-        summary_metrics = [
-            "prop_alive",
-            "prop_extinct",
-            "prop_overflow",
-            "diameter_wasserstein_1d",
-            "diameter_wasserstein_normalized",
-            "trajectory_loss",
-            "biological_plausibility_loss",
-            *BIOLOGICAL_PLAUSIBILITY_COMPONENTS,
-            "cumulative_attempted_daughters_median",
-            "cumulative_established_births_median",
-            "cumulative_deaths_median",
-            "cumulative_tillers_created_median",
-            "establishment_success_rate_median",
-            "turnover_ratio_median",
-            "mean_survival_probability_median",
-            "mean_reproduction_probability_median",
-            "mean_establishment_probability_median",
-            "realized_survival_rate_overall_median",
-            "realized_reproduction_rate_overall_median",
-            "realized_establishment_rate_overall_median",
-        ]
-        for metric in summary_metrics:
-            if metric in group.columns:
-                aggregate_metric_statistics(row, metric, group[metric])
-
-        row.update(
-            hierarchical_fate_bootstrap(
-                sim_group,
-                args.bootstrap_reps,
-                args.bootstrap_seed + question_index * 1009,
-            )
-        )
-        rows.append(row)
-        LOGGER.info(
-            "question summaries: %d/%d complete (%s)",
-            question_index + 1,
-            len(question_groups),
-            question,
-        )
-
-    output = pd.DataFrame(rows)
-    output = add_pareto_flags(output)
-    gate_configured = (
-        any(
-            threshold is not None
-            for threshold in (args.min_alive, args.max_extinct, args.max_overflow)
-        )
-        or (not args.disable_plausibility_score and args.max_plausibility_loss >= 0)
-    )
-    output["gate_configured"] = gate_configured
-    output = output.sort_values(
-        ["pareto_optimal", "accepted_set_fraction", "robust_question_score"],
-        ascending=[False, False, True],
-        na_position="last",
-    ).reset_index(drop=True)
-    output["rank"] = np.arange(1, len(output) + 1)
-    return output
-
-
-def add_pareto_flags(summary: pd.DataFrame) -> pd.DataFrame:
-    if summary.empty:
-        return summary
-    output = summary.copy()
-    objectives = [
-        "prop_extinct_pooled",
-        "prop_overflow_pooled",
-        "diameter_wasserstein_normalized_median",
-    ]
-    if (
-        "biological_plausibility_loss_median" in output.columns
-        and np.isfinite(numeric(output["biological_plausibility_loss_median"])).any()
-    ):
-        objectives.append("biological_plausibility_loss_median")
-    if "trajectory_loss_median" in output.columns and np.isfinite(numeric(output["trajectory_loss_median"])).any():
-        objectives.append("trajectory_loss_median")
-
-    matrix = np.array(
-        output[objectives].apply(numeric).to_numpy(dtype=float),
-        dtype=float,
-        copy=True,
-        order="C",
-    )
-    # Missing objectives are treated as worse than any finite result.
-    for column_index in range(matrix.shape[1]):
-        finite = matrix[np.isfinite(matrix[:, column_index]), column_index]
-        replacement = (float(np.max(finite)) + robust_scale(finite)) if finite.size else 1e9
-        matrix[~np.isfinite(matrix[:, column_index]), column_index] = replacement
-
-    pareto = np.ones(len(output), dtype=bool)
-    for i in range(len(output)):
-        for j in range(len(output)):
-            if i == j:
-                continue
-            no_worse = np.all(matrix[j] <= matrix[i])
-            strictly_better = np.any(matrix[j] < matrix[i])
-            if no_worse and strictly_better:
-                pareto[i] = False
-                break
-    output["pareto_optimal"] = pareto
-    output["pareto_objectives"] = ",".join(objectives)
-    return output
-
-
-def summarize_by_question_ecotype(set_metrics: pd.DataFrame) -> pd.DataFrame:
-    if set_metrics.empty:
-        return pd.DataFrame()
-    rows: list[dict[str, float | int | str]] = []
-    for (question, ecotype), group in set_metrics.groupby(["question", "ecotype"], dropna=False):
-        row: dict[str, float | int | str] = {
-            "question": str(question),
-            "ecotype": str(ecotype),
-            "n_sets": int(group["set_key"].nunique()),
-            "accepted_set_fraction": float(group["passes_biological_gate"].astype(bool).mean()),
-        }
-        for metric in [
-            "prop_alive",
-            "prop_extinct",
-            "prop_overflow",
-            "diameter_wasserstein_normalized",
-            "trajectory_loss",
-            "biological_plausibility_loss",
-            "set_total_score",
-        ]:
-            aggregate_metric_statistics(row, metric, group[metric])
-        rows.append(row)
-    return pd.DataFrame(rows).sort_values(["question", "ecotype"]).reset_index(drop=True)
-
-
-# ---------------------------------------------------------------------------
-# Plotting
-# ---------------------------------------------------------------------------
-
-
-def plot_population_composition(
-    question_summary: pd.DataFrame,
-    path: Path,
-    title: str,
-    dpi: int,
-) -> None:
-    if question_summary.empty:
-        save_empty_plot(path, "Final population composition", "No final simulation summaries found.", dpi)
-        return
-    frame = question_summary.sort_values("rank").copy()
-    labels = frame["question"].astype(str).tolist()
-    x = np.arange(len(frame))
-    alive = numeric(frame["prop_alive_pooled"]).fillna(0).to_numpy()
-    extinct = numeric(frame["prop_extinct_pooled"]).fillna(0).to_numpy()
-    overflow = numeric(frame["prop_overflow_pooled"]).fillna(0).to_numpy()
-
-    fig, ax = plt.subplots(figsize=(max(10, 0.75 * len(labels)), 6))
-    ax.bar(x, alive, label="Alive")
-    ax.bar(x, extinct, bottom=alive, label="Extinct")
-    ax.bar(x, overflow, bottom=alive + extinct, label="Overflow")
-    ax.set_ylim(0, 1.05)
-    ax.set_ylabel("Pooled final proportion")
-    ax.set_xlabel("Question / hypothesis")
-    ax.set_title(f"{title}: mutually exclusive final fates")
-    ax.set_xticks(x)
-    ax.set_xticklabels(labels, rotation=60, ha="right")
-    ax.grid(True, axis="y", alpha=0.25)
-    ax.legend()
-    fig.tight_layout()
-    fig.savefig(path, dpi=dpi)
-    plt.close(fig)
-
-
-def plot_ranked_scores(question_summary: pd.DataFrame, path: Path, title: str, dpi: int) -> None:
-    if question_summary.empty:
-        save_empty_plot(path, "Robust model score", "No question scores found.", dpi)
-        return
-    frame = question_summary.sort_values("robust_question_score").copy()
-    frame = frame[np.isfinite(numeric(frame["robust_question_score"]))]
-    if frame.empty:
-        save_empty_plot(path, "Robust model score", "No finite scores found.", dpi)
-        return
-    labels = frame["question"].astype(str).tolist()
-    values = numeric(frame["robust_question_score"]).to_numpy()
-    fig, ax = plt.subplots(figsize=(max(10, 0.75 * len(labels)), 6))
-    bars = ax.bar(np.arange(len(frame)), values)
-    for bar, pareto in zip(bars, frame["pareto_optimal"].astype(bool)):
-        if pareto:
-            ax.text(
-                bar.get_x() + bar.get_width() / 2,
-                bar.get_height(),
-                "Pareto",
-                ha="center",
-                va="bottom",
-                fontsize=8,
-            )
-    ax.set_ylabel("Robust score (lower is better)")
-    ax.set_xlabel("Question / hypothesis")
-    ax.set_title(f"{title}: robust set-distribution score")
-    ax.set_xticks(np.arange(len(frame)))
-    ax.set_xticklabels(labels, rotation=60, ha="right")
-    ax.grid(True, axis="y", alpha=0.25)
-    fig.tight_layout()
-    fig.savefig(path, dpi=dpi)
-    plt.close(fig)
-
-
-def plot_pareto(question_summary: pd.DataFrame, path: Path, title: str, dpi: int) -> None:
-    if question_summary.empty:
-        save_empty_plot(path, "Pareto comparison", "No question summary found.", dpi)
-        return
-    x = numeric(question_summary["prop_extinct_pooled"])
-    y = numeric(question_summary["diameter_wasserstein_normalized_median"])
-    overflow = numeric(question_summary["prop_overflow_pooled"]).fillna(0)
-    keep = np.isfinite(x) & np.isfinite(y)
-    if not keep.any():
-        save_empty_plot(path, "Pareto comparison", "No finite Pareto plotting metrics found.", dpi)
-        return
-
-    fig, ax = plt.subplots(figsize=(8, 7))
-    sizes = 45 + 500 * overflow[keep].to_numpy(dtype=float)
-    ax.scatter(x[keep], y[keep], s=sizes, alpha=0.8)
-    for xi, yi, label, pareto in zip(
-        x[keep],
-        y[keep],
-        question_summary.loc[keep, "question"].astype(str),
-        question_summary.loc[keep, "pareto_optimal"].astype(bool),
-    ):
-        ax.annotate(
-            f"{label}{' *' if pareto else ''}",
-            (xi, yi),
-            xytext=(4, 4),
-            textcoords="offset points",
-            fontsize=8,
-        )
-    ax.set_xlabel("Pooled extinction proportion (lower is better)")
-    ax.set_ylabel("Median normalized diameter Wasserstein (lower is better)")
-    ax.set_title(f"{title}: fate versus survivor diameter fit\nmarker size reflects overflow")
-    ax.grid(True, alpha=0.25)
-    fig.tight_layout()
-    fig.savefig(path, dpi=dpi)
-    plt.close(fig)
-
-
-def plot_set_metric_boxplots(
-    set_metrics: pd.DataFrame,
-    metric: str,
-    ylabel: str,
-    path: Path,
-    title: str,
-    dpi: int,
-) -> None:
-    if set_metrics.empty or metric not in set_metrics.columns:
-        save_empty_plot(path, ylabel, f"No {metric} data found.", dpi)
-        return
-    questions = sorted(set_metrics["question"].dropna().astype(str).unique())
-    data = [finite_array(set_metrics.loc[set_metrics["question"].astype(str) == question, metric]) for question in questions]
-    keep = [(question, values) for question, values in zip(questions, data) if values.size]
-    if not keep:
-        save_empty_plot(path, ylabel, f"No finite {metric} data found.", dpi)
-        return
-    labels = [item[0] for item in keep]
-    arrays = [item[1] for item in keep]
-    fig, ax = plt.subplots(figsize=(max(10, 0.75 * len(labels)), 6))
-    ax.boxplot(arrays, showfliers=False)
-    ax.set_xticks(np.arange(1, len(labels) + 1))
-    ax.set_xticklabels(labels, rotation=60, ha="right")
-    rng = np.random.default_rng(123)
-    for index, values in enumerate(arrays, start=1):
-        jitter = rng.uniform(-0.08, 0.08, size=len(values))
-        ax.scatter(index + jitter, values, s=20, alpha=0.7)
-    ax.set_ylabel(ylabel)
-    ax.set_xlabel("Question / hypothesis")
-    ax.set_title(f"{title}: set-level {ylabel.lower()}")
-    ax.grid(True, axis="y", alpha=0.25)
-    fig.tight_layout()
-    fig.savefig(path, dpi=dpi)
-    plt.close(fig)
-
-
-def plot_plausibility_components(
-    set_metrics: pd.DataFrame,
-    path: Path,
-    title: str,
-    dpi: int,
-) -> None:
-    available = [
-        component
-        for component in BIOLOGICAL_PLAUSIBILITY_COMPONENTS
-        if component in set_metrics.columns
-    ]
-    if set_metrics.empty or not available:
-        save_empty_plot(path, "Biological plausibility components", "No plausibility components found.", dpi)
-        return
-    questions = sorted(set_metrics["question"].dropna().astype(str).unique())
-    matrix = np.full((len(questions), len(available)), np.nan, dtype=float)
-    for row_index, question in enumerate(questions):
-        subset = set_metrics[set_metrics["question"].astype(str) == question]
-        for column_index, component in enumerate(available):
-            values = finite_array(subset[component])
-            matrix[row_index, column_index] = float(np.median(values)) if values.size else np.nan
-    fig, ax = plt.subplots(figsize=(max(11, 1.15 * len(available)), max(5, 0.55 * len(questions))))
-    image = ax.imshow(matrix, aspect="auto", interpolation="nearest")
-    ax.set_yticks(np.arange(len(questions)))
-    ax.set_yticklabels(questions)
-    labels = [
-        component.removeprefix("prior_").removesuffix("_penalty").replace("_", " ")
-        for component in available
-    ]
-    ax.set_xticks(np.arange(len(available)))
-    ax.set_xticklabels(labels, rotation=45, ha="right")
-    for row_index in range(matrix.shape[0]):
-        for column_index in range(matrix.shape[1]):
-            value = matrix[row_index, column_index]
-            if np.isfinite(value):
-                ax.text(column_index, row_index, f"{value:.2f}", ha="center", va="center", fontsize=7)
-    ax.set_title(f"{title}: median biological-prior penalty by hypothesis")
-    colorbar = fig.colorbar(image, ax=ax)
-    colorbar.set_label("Penalty; lower is better")
-    fig.tight_layout()
-    fig.savefig(path, dpi=dpi)
-    plt.close(fig)
-
-
-def plot_alive_with_prior_envelope(
-    yearly_question: pd.DataFrame,
-    path: Path,
-    title: str,
-    dpi: int,
-    args: argparse.Namespace,
-) -> None:
-    metric = "n_alive_median_across_sets"
-    if yearly_question.empty or metric not in yearly_question.columns:
-        save_empty_plot(path, "Live tillers and rough prior", "No yearly live-tiller data found.", dpi)
-        return
-    all_times = finite_array(yearly_question["time_step"])
-    if all_times.size < 2:
-        save_empty_plot(path, "Live tillers and rough prior", "Too few time points.", dpi)
-        return
-    x_prior = np.linspace(float(np.min(all_times)), float(np.max(all_times)), 300)
-    center, lower, upper = rough_alive_prior_bounds(x_prior, 1.0, args)
-    fig, ax = plt.subplots(figsize=(10, 6))
-    ax.fill_between(x_prior, lower, upper, alpha=0.15, label="Broad biological-prior envelope")
-    ax.plot(x_prior, center, linestyle="--", linewidth=1.5, label="Rough prior center")
-    for question, group in yearly_question.groupby("question", dropna=False):
-        group = group.sort_values("time_step")
-        x = numeric(group["time_step"]).to_numpy(dtype=float)
-        y = numeric(group[metric]).to_numpy(dtype=float)
-        keep = np.isfinite(x) & np.isfinite(y)
-        if keep.any():
-            ax.plot(x[keep], y[keep], linewidth=1.5, label=str(question))
-    ax.set_xlabel("Simulation year / time step")
-    ax.set_ylabel("Living tillers")
-    ax.set_title(f"{title}: live-tiller trajectories versus weak growth prior")
-    ax.grid(True, alpha=0.25)
-    ax.legend(fontsize=7, loc="best")
-    fig.tight_layout()
-    fig.savefig(path, dpi=dpi)
-    plt.close(fig)
-
-
-def plot_optimizer_metric(
-    optimizer_summary: pd.DataFrame,
-    metric: str,
-    ylabel: str,
-    path: Path,
-    title: str,
-    dpi: int,
-) -> None:
-    mean_column = f"{metric}_mean"
-    if optimizer_summary.empty or mean_column not in optimizer_summary.columns:
-        save_empty_plot(path, ylabel, f"No optimizer-history data for {metric}.", dpi)
-        return
-    fig, ax = plt.subplots(figsize=(10, 6))
-    for question, group in optimizer_summary.groupby("question", dropna=False):
-        group = group.sort_values("iteration")
-        x = numeric(group["iteration"])
-        y = numeric(group[mean_column])
-        keep = np.isfinite(x) & np.isfinite(y)
-        if keep.any():
-            ax.plot(x[keep], y[keep], label=str(question), linewidth=1.5)
-    ax.set_xlabel("Optimization/resampling iteration")
-    ax.set_ylabel(ylabel)
-    ax.set_title(f"{title}: optimizer history — {ylabel}")
-    ax.grid(True, alpha=0.25)
-    if optimizer_summary["question"].nunique() <= 20:
-        ax.legend(fontsize=8)
-    else:
-        ax.legend(fontsize=6, loc="center left", bbox_to_anchor=(1.02, 0.5))
-    fig.tight_layout()
-    fig.savefig(path, dpi=dpi)
-    plt.close(fig)
-
-
-def plot_yearly_metric(
-    yearly_question: pd.DataFrame,
-    metric: str,
-    ylabel: str,
-    path: Path,
-    title: str,
-    dpi: int,
-) -> None:
-    median_column = f"{metric}_median_across_sets"
-    low_column = f"{metric}_q10_across_sets"
-    high_column = f"{metric}_q90_across_sets"
-    if yearly_question.empty or median_column not in yearly_question.columns:
-        save_empty_plot(path, ylabel, f"No biological yearly data for {metric}.", dpi)
-        return
-
-    fig, ax = plt.subplots(figsize=(10, 6))
-    any_line = False
-    for question, group in yearly_question.groupby("question", dropna=False):
-        group = group.sort_values("time_step")
-        x = numeric(group["time_step"]).to_numpy(dtype=float)
-        median = numeric(group[median_column]).to_numpy(dtype=float)
-        low = numeric(group[low_column]).to_numpy(dtype=float)
-        high = numeric(group[high_column]).to_numpy(dtype=float)
-        keep = np.isfinite(x) & np.isfinite(median)
-        if not keep.any():
-            continue
-        line = ax.plot(x[keep], median[keep], linewidth=1.5, label=str(question))[0]
-        band_keep = keep & np.isfinite(low) & np.isfinite(high)
-        if band_keep.any():
-            ax.fill_between(
-                x[band_keep],
-                low[band_keep],
-                high[band_keep],
-                alpha=0.12,
-                color=line.get_color(),
-            )
-        any_line = True
-
-    if not any_line:
-        plt.close(fig)
-        save_empty_plot(path, ylabel, f"No finite biological yearly data for {metric}.", dpi)
-        return
-    ax.set_xlabel("Simulation year / time step")
-    ax.set_ylabel(ylabel)
-    ax.set_title(f"{title}: biological trajectory — {ylabel}\nline = median set; band = 10th–90th percentile across sets")
-    ax.grid(True, alpha=0.25)
-    if yearly_question["question"].nunique() <= 20:
-        ax.legend(fontsize=8)
-    else:
-        ax.legend(fontsize=6, loc="center left", bbox_to_anchor=(1.02, 0.5))
-    fig.tight_layout()
-    fig.savefig(path, dpi=dpi)
-    plt.close(fig)
-
-
-def make_plots(
-    question_summary: pd.DataFrame,
-    set_metrics: pd.DataFrame,
-    optimizer_summary: pd.DataFrame,
-    yearly_question: pd.DataFrame,
-    out_dir: Path,
-    title: str,
-    dpi: int,
-    args: argparse.Namespace,
-) -> None:
-    plot_dir = out_dir / "plots"
-    optimizer_dir = plot_dir / "optimizer_history"
-    yearly_dir = plot_dir / "biological_trajectories"
-    plot_dir.mkdir(parents=True, exist_ok=True)
-    optimizer_dir.mkdir(parents=True, exist_ok=True)
-    yearly_dir.mkdir(parents=True, exist_ok=True)
-
-    plot_population_composition(question_summary, plot_dir / "population_composition.png", title, dpi)
-    plot_ranked_scores(question_summary, plot_dir / "robust_question_scores.png", title, dpi)
-    plot_pareto(question_summary, plot_dir / "pareto_fate_vs_diameter.png", title, dpi)
-    plot_set_metric_boxplots(
-        set_metrics,
-        "diameter_wasserstein_normalized",
-        "Normalized diameter Wasserstein distance",
-        plot_dir / "set_distribution_diameter_wasserstein.png",
-        title,
-        dpi,
-    )
-    plot_set_metric_boxplots(
-        set_metrics,
-        "biological_plausibility_loss",
-        "Biological plausibility loss",
-        plot_dir / "set_distribution_biological_plausibility.png",
-        title,
-        dpi,
-    )
-    plot_plausibility_components(
-        set_metrics,
-        plot_dir / "biological_plausibility_components.png",
-        title,
-        dpi,
-    )
-    plot_alive_with_prior_envelope(
-        yearly_question,
-        plot_dir / "trajectory_n_alive_with_prior_envelope.png",
-        title,
-        dpi,
-        args,
-    )
-    plot_set_metric_boxplots(
-        set_metrics,
-        "set_total_score",
-        "Total set score",
-        plot_dir / "set_distribution_total_score.png",
-        title,
-        dpi,
-    )
-    plot_set_metric_boxplots(
-        set_metrics,
-        "cumulative_established_births_median",
-        "Median cumulative established births",
-        plot_dir / "set_distribution_cumulative_births.png",
-        title,
-        dpi,
-    )
-    plot_set_metric_boxplots(
-        set_metrics,
-        "cumulative_deaths_median",
-        "Median cumulative deaths",
-        plot_dir / "set_distribution_cumulative_deaths.png",
-        title,
-        dpi,
-    )
-
-    optimizer_plot_specs = {
-        "prop_alive": "Mean final proportion alive",
-        "prop_extinct": "Mean final proportion extinct",
-        "prop_overflow": "Mean final proportion overflow",
-        "avg_tussock_diameter": "Mean final average tussock diameter",
-    }
-    for metric, ylabel in optimizer_plot_specs.items():
-        plot_optimizer_metric(
-            optimizer_summary,
-            metric,
-            ylabel,
-            optimizer_dir / f"optimizer_history_{metric}.png",
-            title,
-            dpi,
-        )
-
-    yearly_plot_specs = {
-        "n_alive": "Living tillers",
-        "n_dead": "Currently retained dead tillers",
-        "diameter": "Tussock diameter",
-        "attempted_daughters": "Attempted daughters per year",
-        "established_daughters": "Established daughters per year",
-        "deaths_this_step": "Deaths per year",
-        "cumulative_attempted_daughters": "Cumulative attempted daughters",
-        "cumulative_established_births": "Cumulative established births",
-        "cumulative_deaths": "Cumulative deaths",
-        "cumulative_tillers_created": "Cumulative actual tillers created",
-        "mean_survival_probability": "Mean survival probability",
-        "mean_reproduction_probability": "Mean reproduction probability",
-        "mean_establishment_probability": "Mean establishment probability",
-        "realized_survival_rate": "Realized survival rate",
-        "realized_reproduction_rate": "Realized reproduction rate",
-        "realized_establishment_rate": "Realized establishment rate",
-    }
-    for metric, ylabel in yearly_plot_specs.items():
-        plot_yearly_metric(
-            yearly_question,
-            metric,
-            ylabel,
-            yearly_dir / f"trajectory_{metric}.png",
-            title,
-            dpi,
-        )
-
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
-
-
-def main() -> None:
-    args = parse_args()
-    h_dir = Path(args.h_dir).resolve()
-    if not h_dir.exists():
-        raise FileNotFoundError(f"h-dir does not exist: {h_dir}")
-    if not h_dir.is_dir():
-        raise NotADirectoryError(f"h-dir is not a directory: {h_dir}")
-
-    ecotype = args.ecotype.strip()
-    if args.out_dir:
-        out_dir = Path(args.out_dir).resolve()
-    else:
-        suffix = ecotype if ecotype else "all_ecotypes"
-        out_dir = h_dir / f"higher_level_comparison_{suffix}"
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    args.workers = resolve_workers(args.workers)
-    args.progress_every = max(1, args.progress_every)
-    if args.prior_adult_alive_min <= 0:
-        raise ValueError("--prior-adult-alive-min must be > 0")
-    if args.prior_adult_alive_max <= args.prior_adult_alive_min:
-        raise ValueError("--prior-adult-alive-max must exceed --prior-adult-alive-min")
-    if args.prior_alive_envelope_factor <= 1:
-        raise ValueError("--prior-alive-envelope-factor must be > 1")
-    if args.prior_mature_years <= 0:
-        raise ValueError("--prior-mature-years must be > 0")
-    log_file = (
-        Path(args.log_file).resolve()
-        if args.log_file
-        else out_dir / "higher_level_comparison.log"
-    )
-    setup_logging(log_file, args.log_level)
-
-    title = args.title if args.title else h_dir.name
-    title = f"{title} ({ecotype})" if ecotype else f"{title} (all ecotypes combined)"
-
-    run_start = time.perf_counter()
-    LOGGER.info("h-dir: %s", h_dir)
-    LOGGER.info("ecotype filter: %s", ecotype if ecotype else "[all ecotypes combined]")
-    LOGGER.info("output directory: %s", out_dir)
-    LOGGER.info("log file: %s", log_file)
-    LOGGER.info("worker threads: %d", args.workers)
-    LOGGER.info("bootstrap replicates: %d", args.bootstrap_reps)
-    LOGGER.info(
-        "biological plausibility score: %s (weight %.3f; gate %.3f)",
-        "disabled" if args.disable_plausibility_score else "enabled",
-        args.weight_plausibility,
-        args.max_plausibility_loss,
-    )
-    LOGGER.info("biological prior: %s", BIOLOGICAL_PRIOR_REFERENCE)
-    LOGGER.info("all CSV and plot writes are serialized on the main thread")
-
-    with logged_stage("discover and load optimizer histories"):
-        optimizer_history, result_files = load_all_optimizer_history(
-            h_dir,
-            ecotype,
-            args.include_nonstandard_files,
-            args.workers,
-            args.progress_every,
-        )
-        if not result_files:
-            raise RuntimeError(
-                "No final_population_results.csv files found. Expected layout:\n"
-                f"  {h_dir}/<question>/resampled_fits[_N]/<ecotype>/set_001/final_population_results.csv"
-            )
-        LOGGER.info("discovered %d optimizer-history file(s)", len(result_files))
-
-    with logged_stage("summarize optimizer histories"):
-        last_optimizer_rows = get_last_optimizer_rows(optimizer_history)
-        optimizer_summary = summarize_optimizer_history(optimizer_history)
-
-    # Keep exactly one result file per PHYSICAL set directory when loading final
-    # stochastic outputs. This prevents --include-nonstandard-files from loading
-    # the same final_sims directory multiple times, while still retaining every
-    # resampled_fits* batch for pooling.
-    physical_result_file_by_set: dict[str, Path] = {}
-    for result_file in result_files:
-        metadata = metadata_from_result_file(h_dir, result_file)
-        physical_result_file_by_set.setdefault(metadata["physical_set_key"], result_file)
-    physical_result_files = list(physical_result_file_by_set.values())
-
-    logical_set_keys = {
-        metadata_from_result_file(h_dir, path)["set_key"]
-        for path in physical_result_files
-    }
-    resample_batches = {
-        metadata_from_result_file(h_dir, path)["resample_batch"]
-        for path in physical_result_files
-    }
-    LOGGER.info(
-        "physical parameter-set directories to inspect: %d across %d resampled_fits* batch(es)",
-        len(physical_result_files),
-        len(resample_batches),
-    )
-    LOGGER.info("logical pooled parameter sets: %d", len(logical_set_keys))
-
-    with logged_stage("load final stochastic simulation summaries"):
-        final_sim = load_all_final_sim_summaries(
-            h_dir,
-            physical_result_files,
-            args.workers,
-            args.progress_every,
-        )
-        if final_sim.empty:
-            raise RuntimeError(
-                "No final simulation summary files found under "
-                "<set>/final_sims/summaries/summary_*.csv"
-            )
-        LOGGER.info("loaded %d final simulation row(s)", len(final_sim))
-
-    with logged_stage("load yearly biological summaries"):
-        yearly_sim = load_all_yearly_summaries(
-            h_dir,
-            physical_result_files,
-            args.workers,
-            args.progress_every,
-        )
-        LOGGER.info("loaded %d yearly simulation row(s)", len(yearly_sim))
-
-    with logged_stage("aggregate yearly trajectories"):
-        yearly_set = summarize_yearly_by_set(yearly_sim)
-        yearly_question = summarize_yearly_by_question(yearly_set)
-        trajectory_targets = read_trajectory_targets(args.trajectory_targets_csv)
-        prior_configuration = biological_prior_configuration(args)
-
-    with logged_stage("calculate parameter-set metrics and scores"):
-        set_metrics = build_set_metrics(
-            final_sim,
-            yearly_set,
-            physical_result_files,
-            h_dir,
-            args,
-            trajectory_targets,
-        )
-
-    with logged_stage("calculate question summaries and bootstrap intervals"):
-        question_summary = summarize_questions(set_metrics, final_sim, args)
-        question_ecotype_summary = summarize_by_question_ecotype(set_metrics)
-
-    with logged_stage("write CSV outputs"):
-        standard_outputs = [
-            (optimizer_history, out_dir / "optimizer_history_all_rows.csv"),
-            (last_optimizer_rows, out_dir / "optimizer_history_final_rows_by_set.csv"),
-            (optimizer_summary, out_dir / "optimizer_history_question_summary.csv"),
-            (set_metrics, out_dir / "parameter_set_metrics_and_scores.csv"),
-            (question_summary, out_dir / "question_model_selection_summary.csv"),
-            (question_ecotype_summary, out_dir / "question_summary_by_ecotype.csv"),
-            (yearly_set, out_dir / "yearly_summary_by_parameter_set.csv"),
-            (yearly_question, out_dir / "yearly_summary_by_question.csv"),
-            (prior_configuration, out_dir / "biological_plausibility_prior_configuration.csv"),
-        ]
-        for frame, output_path in standard_outputs:
-            write_csv_atomic(frame, output_path)
-
-        if args.skip_large_compiled_csvs:
-            LOGGER.info("Skipping large row-level compiled CSVs by request")
-        else:
-            write_csv_atomic(
-                final_sim,
-                out_dir / "final_simulation_summaries_compiled.csv",
-            )
-            write_csv_atomic(
-                yearly_sim,
-                out_dir / "yearly_simulation_summaries_compiled.csv",
-            )
-
-    if args.skip_plots:
-        LOGGER.info("Skipping plots by request")
-    else:
-        with logged_stage("generate plots"):
-            make_plots(
-                question_summary,
-                set_metrics,
-                optimizer_summary,
-                yearly_question,
-                out_dir,
-                title,
-                args.plot_dpi,
-                args,
-            )
-
-    elapsed = time.perf_counter() - run_start
-    LOGGER.info("========================================")
-    LOGGER.info("Deprecated overgrown class: ignored")
-    LOGGER.info("questions: %d", set_metrics["question"].nunique())
-    LOGGER.info("parameter sets: %d", set_metrics["set_key"].nunique())
-    LOGGER.info("final stochastic simulations: %d", len(final_sim))
-    LOGGER.info("yearly simulation rows: %d", len(yearly_sim))
-    LOGGER.info("total runtime: %.2f s", elapsed)
-    LOGGER.info("Primary model-selection output: %s", out_dir / "question_model_selection_summary.csv")
-    LOGGER.info("Parameter-set scores: %s", out_dir / "parameter_set_metrics_and_scores.csv")
-    LOGGER.info("Yearly question summary: %s", out_dir / "yearly_summary_by_question.csv")
-    LOGGER.info("Log: %s", log_file)
-
-    if not question_summary.empty:
-        columns = [
-            "rank",
-            "question",
-            "pareto_optimal",
-            "n_sets",
-            "n_sims_pooled",
-            "prop_alive_pooled",
-            "prop_extinct_pooled",
-            "prop_overflow_pooled",
-            "diameter_wasserstein_normalized_median",
-            "trajectory_loss_median",
-            "biological_plausibility_loss_median",
-            "accepted_set_fraction",
-            "robust_question_score",
-        ]
-        columns = [column for column in columns if column in question_summary.columns]
-        LOGGER.info("Question ranking:\n%s", question_summary[columns].to_string(index=False))
-
-
-if __name__ == "__main__":
-    main()
+    summary=pd.DataFrame(rows).sort_values(['accepted_set_fraction','robust_score'],ascending=[False,True],na_position='last');summary.insert(0,'rank',np.arange(1,len(summary)+1));
+    summary=add_pareto(summary)
+    shortlist_columns=['rank','question','pareto_eligible','pareto_optimal','pareto_layer','pareto_dominated_by','pareto_exclusion_reason','n_sets','n_sets_with_diameter_fit','n_sims','n_survivors','prop_alive_mean','prop_extinct_mean','prop_overflow_mean','prop_incomplete_mean','diameter_w1_normalized_median_across_sets','robust_score','accepted_set_fraction']
+    shortlist=summary[shortlist_columns].sort_values(['pareto_layer','rank'],na_position='last')
+    write(shortlist,'pareto_h2_candidates')
+    LOG.info('Pareto front: %d of %d eligible mechanisms; %d mechanisms total',int(summary.pareto_optimal.sum()),int(summary.pareto_eligible.sum()),len(summary))
+    if summary.pareto_optimal.any():
+        LOG.info('H2 front candidates: %s',', '.join(shortlist.loc[shortlist.pareto_optimal,'question']))
+
+    # Both survivor-only and observed-at-year trajectories are explicitly exported.
+    ysets=[];yquestions=[]
+    if not y.empty:
+        for cohort,frame in [('survivors',y[y.fate=='alive']),('observed',y)]:
+            if frame.empty:continue
+            ss=stats_by(frame,KEY+['time_step'],list(TRAJ));counts=frame.groupby(KEY+['time_step']).sim_id.nunique().rename('n_sims_observed').reset_index();ss=ss.merge(counts,on=KEY+['time_step']);ss['cohort']=cohort;ysets.append(ss)
+            qq=stats_by(ss,['question','time_step'],[m+'_median' for m in TRAJ]);qq=qq.rename(columns={m+'_median_'+s:m+'_'+s for m in TRAJ for s in ['median','q10','q90','n']});counts=ss.groupby(['question','time_step']).agg(n_sets_observed=('set_key','nunique'),n_sims_observed=('n_sims_observed','sum')).reset_index();qq=qq.merge(counts,on=['question','time_step']);qq['cohort']=cohort;yquestions.append(qq)
+    ys=concat(ysets);yq=concat(yquestions)
+    refs=[]
+    for kind,provided,name,xlsx in [('harvest',a.harvest,'eriophorum_tiller_count_diameter.csv','all_data.xlsx'),('packing',a.packing_reference,'eriophorum_tiller_packing.csv','figS3.xlsx')]:
+        path=provided or next((p for p in [a.input_data/name,a.input_data/xlsx] if p.exists()),None);ref=reference(path,kind)
+        if not ref.empty:refs.append(ref)
+        else:LOG.info('No usable %s empirical reference; skipping that overlay',kind)
+    ref=concat(refs);write(empirical_residuals(f,ref),'empirical_count_residuals_by_set');packrows=[];snapshots=[]
+    if not a.skip_packing and (a.packing_sims_per_set or a.packing_failed_sims_per_set):
+        for i,(sk,g) in enumerate(f.groupby('set_key'),1):
+            yy=y[y.set_key==sk] if not y.empty else pd.DataFrame();rr,ss=pack_set((g,yy),a);packrows.extend(rr);snapshots.extend(ss)
+            if i%max(1,a.progress_every)==0:LOG.info('Packing: %d sets',i)
+    pack=pd.DataFrame(packrows)
+    if not pack.empty:
+        terminal=pack[pack.terminal];p=stats_by(terminal[terminal.fate=='alive'],KEY,list(PACK));
+        if not p.empty:sets=sets.merge(p,on=KEY,how='left',suffixes=('','_packing'))
+        pp=stats_by(terminal,KEY+['fate'],list(PACK));write(stats_by(pp,['question','fate'],[m+'_median' for m in PACK]),'packing_terminal_by_question')
+    write(sets,'parameter_set_metrics_and_scores');write(summary,'question_model_selection_summary');write(ys,'yearly_summary_by_parameter_set');write(yq,'yearly_summary_by_question');write(pack,'packing_by_simulation_year');write(ref,'empirical_reference');
+    if not h.empty:write(h,'optimizer_history_all_rows')
+    if not a.skip_large_compiled_csvs:write(f,'final_simulation_summaries_compiled');write(y,'yearly_simulation_summaries_compiled')
+    if not a.skip_plots:make_plots(a,summary,sets,f,yq[yq.cohort=='survivors'] if not yq.empty else yq,pack,ref,snapshots,h,obs_by)
+    LOG.info('Finished: %d completed sets, %d final sims, %d yearly rows, %d coordinate snapshots',len(sets),len(f),len(y),len(pack));LOG.info('Results: %s',a.out_dir)
+
+if __name__=='__main__':main()
