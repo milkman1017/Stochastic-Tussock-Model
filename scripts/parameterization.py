@@ -13,54 +13,14 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from PIL import Image
-import cma
 try:
     import seaborn as sns
     _HAS_SNS = True
 except Exception:
     _HAS_SNS = False
 
-RADIAL_FORMS = {
-    "none",
-    "linear",
-    "quadratic",
-    "logarithmic",
-    "saturating",
-    "exponential",
-    "full_quadratic",
-    "centered_gaussian",
-    "radial_hinge",
-}
-
-SCALE_RADIAL_FORMS = {"logarithmic", "saturating", "exponential", "centered_gaussian", "radial_hinge"}
-
-CROWDING_FORMS = {
-    "none",
-    "linear",
-    "quadratic",
-    "hinge",
-    "hill",
-}
-
-ALL_MODEL_PARAM_NAMES = [
-    "beta_survival",
-    "beta2_survival",
-    "h_survival",
-    "beta_reproduction",
-    "beta2_reproduction",
-    "h_reproduction",
-    "k_crowd_survival",
-    "k_crowd_reproduction",
-    "crowd_threshold_survival",
-    "crowd_threshold_reproduction",
-    "crowd_half_survival",
-    "crowd_half_reproduction",
-    "crowd_hill_survival",
-    "crowd_hill_reproduction",
-    "leaf_offset",
-    "reproduction_cost",
-]
-
+LOCAL_FORMS = {"none", "linear", "quadratic", "logarithmic"}
+ALL_MODEL_PARAM_NAMES = ['leaf_offset', 'reproduction_cost', 'competition_radius_cm', 'necromass_radius_cm', 'k_competition_survival', 'k_competition_reproduction', 'beta_necromass_survival', 'beta_necromass_reproduction']
 
 @dataclass
 class ParameterConstraint:
@@ -110,14 +70,13 @@ class PlotSettings:
 
 @dataclass
 class MechanismSettings:
-    use_crowding_survival: bool
-    use_crowding_reproduction: bool
-    crowding_radius_cm: float
-    spatial_survival_form: str
-    spatial_reproduction_form: str
-    crowding_survival_form: str
-    crowding_reproduction_form: str
-    reproduction_cost_form: str = "none"
+    competition_survival_form: str
+    competition_reproduction_form: str
+    necromass_survival_form: str
+    necromass_reproduction_form: str
+    reproduction_cost_form: str
+    competition_reference_leaf_area_density: float
+    necromass_reference_g_cm2: float
 
 
 @dataclass
@@ -162,61 +121,12 @@ def resolve_path(base_dir: Path, raw_path: str) -> Path:
     return (base_dir / p).resolve()
 
 
-def canonical_radial_form(raw: str) -> str:
+def canonical_local_form(raw: str) -> str:
     form = str(raw).strip().lower()
-    aliases = {
-        "": "none",
-        "log": "logarithmic",
-        "sat": "saturating",
-        "hyperbolic": "saturating",
-        "exp": "exponential",
-    }
-    form = aliases.get(form, form)
-    if form not in RADIAL_FORMS:
-        raise ValueError(
-            f"Unknown radial form '{raw}'. Allowed forms: {sorted(RADIAL_FORMS)}"
-        )
+    form = {"log": "logarithmic", "": "none"}.get(form, form)
+    if form not in LOCAL_FORMS:
+        raise ValueError(f"Unknown local feedback form {raw!r}: {sorted(LOCAL_FORMS)}")
     return form
-
-
-def radial_params_for(process: str, form: str) -> list[str]:
-    form = canonical_radial_form(form)
-    if form == "none":
-        return []
-    params = [f"beta_{process}"]
-    if form == "full_quadratic":
-        params.append(f"beta2_{process}")
-    elif form in SCALE_RADIAL_FORMS:
-        params.append(f"h_{process}")
-    return params
-
-
-def canonical_crowding_form(raw: str) -> str:
-    form = str(raw).strip().lower()
-    aliases = {
-        "": "linear",
-        "threshold": "hinge",
-        "sigmoid": "hill",
-        "sigmoidal": "hill",
-    }
-    form = aliases.get(form, form)
-    if form not in CROWDING_FORMS:
-        raise ValueError(
-            f"Unknown crowding form '{raw}'. Allowed forms: {sorted(CROWDING_FORMS)}"
-        )
-    return form
-
-
-def crowding_params_for(process: str, form: str) -> list[str]:
-    form = canonical_crowding_form(form)
-    if form == "none":
-        return []
-    params = [f"k_crowd_{process}"]
-    if form == "hinge":
-        params.append(f"crowd_threshold_{process}")
-    elif form == "hill":
-        params.extend([f"crowd_half_{process}", f"crowd_hill_{process}"])
-    return params
 
 
 # Fetcher, N. (1983). Optimal life-history characteristics and vegetative demography in Eriophorum vaginatum. Journal of Ecology 71(2):561-570. DOI: 10.2307/2259734.
@@ -231,50 +141,24 @@ def read_reproduction_cost_form(config):
 
 
 def determine_active_params(config: configparser.ConfigParser) -> list[str]:
-    mech = config["Mechanisms"] if config.has_section("Mechanisms") else {}
-    survival_form = canonical_radial_form(mech.get("spatial_survival_form", "none"))
-    reproduction_form = canonical_radial_form(mech.get("spatial_reproduction_form", "none"))
-    def optimize_enabled(name: str, fallback: bool = True) -> bool:
-        if not config.has_section("ParameterActivation"):
-            return fallback
-        return config.getboolean(
-            "ParameterActivation",
-            f"optimize_{name}",
-            fallback=fallback,
-        )
-    active = []
-    if optimize_enabled("leaf_offset", True):
-        active.append("leaf_offset")
-    for name in radial_params_for("survival", survival_form):
-        if optimize_enabled(name, True):
-            active.append(name)
-    for name in radial_params_for("reproduction", reproduction_form):
-        if optimize_enabled(name, True):
-            active.append(name)
-    if str(mech.get("use_crowding_survival", "false")).lower() == "true":
-        survival_crowding_form = canonical_crowding_form(
-            mech.get("crowding_survival_form", "linear")
-        )
-        for name in crowding_params_for("survival", survival_crowding_form):
-            if optimize_enabled(name, True):
+    mech = config["Mechanisms"]
+    if mech.get("demographic_model") != "local_feedback_v2":
+        raise ValueError("Local driver requires demographic_model = local_feedback_v2")
+    def enabled(name):
+        return config.getboolean("ParameterActivation", f"optimize_{name}", fallback=True)
+    active = ["leaf_offset"] if enabled("leaf_offset") else []
+    for mechanism, prefix in (("competition", "k_competition"), ("necromass", "beta_necromass")):
+        forms = {process: canonical_local_form(mech.get(f"{mechanism}_{process}_form", "none"))
+                 for process in ("survival", "reproduction")}
+        if any(f != "none" for f in forms.values()) and enabled(f"{mechanism}_radius_cm"):
+            active.append(f"{mechanism}_radius_cm")
+        for process, form in forms.items():
+            name = f"{prefix}_{process}"
+            if form != "none" and enabled(name):
                 active.append(name)
-    if str(mech.get("use_crowding_reproduction", "false")).lower() == "true":
-        reproduction_crowding_form = canonical_crowding_form(
-            mech.get("crowding_reproduction_form", "linear")
-        )
-        for name in crowding_params_for("reproduction", reproduction_crowding_form):
-            if optimize_enabled(name, True):
-                active.append(name)
-    if read_reproduction_cost_form(config) != "none" and optimize_enabled("reproduction_cost", True):
+    if read_reproduction_cost_form(config) != "none" and enabled("reproduction_cost"):
         active.append("reproduction_cost")
-    # Preserve order and guard against accidental duplicates.
-    out = []
-    seen = set()
-    for name in active:
-        if name not in seen:
-            seen.add(name)
-            out.append(name)
-    return out
+    return active
 
 
 def parse_parameter_constraint(raw: str) -> ParameterConstraint:
@@ -310,20 +194,12 @@ def parse_parameter_constraint(raw: str) -> ParameterConstraint:
 
 def read_parameter_constraints(config: configparser.ConfigParser) -> dict[str, ParameterConstraint]:
     constraints = {name: ParameterConstraint() for name in ALL_MODEL_PARAM_NAMES}
-    constraints["reproduction_cost"] = ParameterConstraint(lower=0.0, upper=1.5)
-    # h parameters are fitted distance scales and must stay strictly positive.
-    constraints["h_survival"] = ParameterConstraint(lower=1e-3, upper=None)
-    constraints["beta2_survival"] = ParameterConstraint(lower=-0.2, upper=0.2)
-    constraints["h_reproduction"] = ParameterConstraint(lower=1e-3, upper=None)
-    constraints["beta2_reproduction"] = ParameterConstraint(lower=-0.2, upper=0.2)
-    constraints["k_crowd_survival"] = ParameterConstraint(lower=1e-12, upper=None)
-    constraints["k_crowd_reproduction"] = ParameterConstraint(lower=1e-12, upper=None)
-    constraints["crowd_threshold_survival"] = ParameterConstraint(lower=0.0, upper=None)
-    constraints["crowd_threshold_reproduction"] = ParameterConstraint(lower=0.0, upper=None)
-    constraints["crowd_half_survival"] = ParameterConstraint(lower=1e-3, upper=None)
-    constraints["crowd_half_reproduction"] = ParameterConstraint(lower=1e-3, upper=None)
-    constraints["crowd_hill_survival"] = ParameterConstraint(lower=1e-3, upper=None)
-    constraints["crowd_hill_reproduction"] = ParameterConstraint(lower=1e-3, upper=None)
+    # Exploratory numerical search bounds, not measured physiological priors.
+    for name, lo, hi in (("leaf_offset",-300,600), ("reproduction_cost",0,1.5),
+                         ("competition_radius_cm",0.5,5), ("necromass_radius_cm",0.5,5),
+                         ("k_competition_survival",0,8), ("k_competition_reproduction",0,8),
+                         ("beta_necromass_survival",-8,8), ("beta_necromass_reproduction",-8,8)):
+        constraints[name] = ParameterConstraint(lo,hi)
     if not config.has_section("ParameterConstraints"):
         return constraints
     for name in ALL_MODEL_PARAM_NAMES:
@@ -421,23 +297,15 @@ def load_combined_config(config_path: str, cli_sites=None):
         print_fail_breakdown=read_bool(config, "Plotting", "print_fail_breakdown", fallback=False),
     )
     mechanisms = MechanismSettings(
-        use_crowding_survival=read_bool(config, "Mechanisms", "use_crowding_survival", fallback=False),
-        use_crowding_reproduction=read_bool(config, "Mechanisms", "use_crowding_reproduction", fallback=False),
-        crowding_radius_cm=config.getfloat("Mechanisms", "crowding_radius_cm", fallback=2.0),
-        spatial_survival_form=canonical_radial_form(
-            config.get("Mechanisms", "spatial_survival_form", fallback="none")
-        ),
-        spatial_reproduction_form=canonical_radial_form(
-            config.get("Mechanisms", "spatial_reproduction_form", fallback="none")
-        ),
-        crowding_survival_form=canonical_crowding_form(
-            config.get("Mechanisms", "crowding_survival_form", fallback="linear")
-        ),
-        crowding_reproduction_form=canonical_crowding_form(
-            config.get("Mechanisms", "crowding_reproduction_form", fallback="linear")
-        ),
+        **{f"{kind}_{proc}_form": canonical_local_form(config.get("Mechanisms", f"{kind}_{proc}_form", fallback="none"))
+           for kind in ("competition", "necromass") for proc in ("survival", "reproduction")},
         reproduction_cost_form=read_reproduction_cost_form(config),
+        competition_reference_leaf_area_density=config.getfloat("Mechanisms", "competition_reference_leaf_area_density", fallback=11*(310.3036469/100)/(4*math.pi)),
+        necromass_reference_g_cm2=config.getfloat("Mechanisms", "necromass_reference_g_cm2", fallback=1.0),
     )
+    for v in (mechanisms.competition_reference_leaf_area_density, mechanisms.necromass_reference_g_cm2):
+        if not math.isfinite(v) or v <= 0:
+            raise ValueError("Reference densities must be positive and finite")
     resampling = ResamplingSettings(
         n_sets=config.getint("Resampling", "n_sets", fallback=1),
         train_percent=config.getfloat("Resampling", "train_percent", fallback=100.0),
@@ -446,6 +314,8 @@ def load_combined_config(config_path: str, cli_sites=None):
     )
     if resampling.random_seed == -1:
         resampling.random_seed = None
+    for key in ("competition_reference_leaf_area_density", "necromass_reference_g_cm2"):
+        config.set("Mechanisms", key, str(getattr(mechanisms,key)))
     active_params = determine_active_params(config)
     param_constraints = read_parameter_constraints(config)
     sites = cli_sites if cli_sites is not None else None
@@ -473,22 +343,10 @@ def _safe_makedirs(dirpath: str | Path):
 
 def default_parameter_values() -> OrderedDict:
     return OrderedDict([
-        ("beta_survival", 0.0),
-        ("beta2_survival", 0.0),
-        ("h_survival", 5.0),
-        ("beta_reproduction", 0.0),
-        ("beta2_reproduction", 0.0),
-        ("h_reproduction", 5.0),
-        ("k_crowd_survival", 0.1),
-        ("k_crowd_reproduction", 0.1),
-        ("crowd_threshold_survival", 5.0),
-        ("crowd_threshold_reproduction", 5.0),
-        ("crowd_half_survival", 5.0),
-        ("crowd_half_reproduction", 5.0),
-        ("crowd_hill_survival", 2.0),
-        ("crowd_hill_reproduction", 2.0),
-        ("leaf_offset", 0.0),
-        ("reproduction_cost", 0.0),
+        ("leaf_offset",0.0), ("reproduction_cost",0.0),
+        ("competition_radius_cm",2.0), ("necromass_radius_cm",2.0),
+        ("k_competition_survival",0.0), ("k_competition_reproduction",0.0),
+        ("beta_necromass_survival",0.0), ("beta_necromass_reproduction",0.0),
     ])
 
 
@@ -525,59 +383,17 @@ def random_initial_parameters(
     params = default_parameter_values()
     if param_constraints is None:
         param_constraints = {}
-    def logu(lo, hi):
-        return 10 ** rng.uniform(math.log10(lo), math.log10(hi))
-    def beta_init(process: str) -> float:
-        form = "linear"
-        if mechanisms is not None:
-            form = (
-                mechanisms.spatial_survival_form
-                if process == "survival"
-                else mechanisms.spatial_reproduction_form
-            )
-        # These are initialization ranges, not biological bounds. beta remains
-        # sign-free so H1 can discover either increasing or decreasing radial effects.
-        if form == "quadratic":
-            return rng.uniform(-0.02, 0.02)
-        if form in {"linear", "full_quadratic", "radial_hinge"}:
-            return rng.uniform(-0.20, 0.20)
-        if form == "exponential":
-            return rng.uniform(-1.0, 1.0)
-        return rng.uniform(-5.0, 5.0)
     for name in active_params:
-        if name == "beta_survival":
-            params[name] = beta_init("survival")
-        elif name == "beta_reproduction":
-            params[name] = beta_init("reproduction")
-        elif name in {"beta2_survival", "beta2_reproduction"}:
-            params[name] = rng.uniform(-0.02, 0.02)
-        elif name in {"h_survival", "h_reproduction"}:
-            params[name] = logu(0.5, 30.0)
-        elif name in {"k_crowd_survival", "k_crowd_reproduction"}:
-            process = "survival" if name.endswith("survival") else "reproduction"
-            crowd_form = "linear"
-            if mechanisms is not None:
-                crowd_form = (
-                    mechanisms.crowding_survival_form
-                    if process == "survival"
-                    else mechanisms.crowding_reproduction_form
-                )
-            if crowd_form == "quadratic":
-                params[name] = logu(1e-7, 0.1)
-            elif crowd_form == "hill":
-                params[name] = logu(1e-3, 10.0)
-            else:
-                params[name] = logu(1e-4, 3.0)
-        elif name in {"crowd_threshold_survival", "crowd_threshold_reproduction"}:
-            params[name] = rng.uniform(0.0, 30.0)
-        elif name in {"crowd_half_survival", "crowd_half_reproduction"}:
-            params[name] = logu(0.5, 30.0)
-        elif name in {"crowd_hill_survival", "crowd_hill_reproduction"}:
-            params[name] = logu(0.5, 4.0)
+        if name.endswith("_radius_cm"):
+            params[name] = 10**rng.uniform(math.log10(0.5),math.log10(5.0))
+        elif name.startswith("k_competition_"):
+            params[name] = rng.uniform(0.0,2.0)
+        elif name.startswith("beta_necromass_"):
+            params[name] = rng.uniform(-2.0,2.0)
         elif name == "leaf_offset":
-            params[name] = rng.uniform(-200.0, 200.0)
+            params[name] = rng.uniform(-200.0,200.0)
         elif name == "reproduction_cost":
-            params[name] = rng.uniform(0.0, 1.5)
+            params[name] = rng.uniform(0.0,1.5)
     for k in params:
         params[k] = coerce_model_param(k, params[k], param_constraints)
     return params
@@ -635,46 +451,6 @@ def vector_to_params(
     return out
 
 
-def sample_random_params_around(
-    base_params: OrderedDict,
-    active_params: list[str],
-    log10_span: float,
-    param_constraints: dict[str, ParameterConstraint] | None = None,
-) -> OrderedDict:
-    out = OrderedDict(base_params)
-    if param_constraints is None:
-        param_constraints = {}
-    def logmul_positive(v, span):
-        basep = float(max(1e-12, abs(v)))
-        return basep * (10 ** random.uniform(-span, span))
-    for k in active_params:
-        base = float(base_params[k])
-        if k in {"beta2_survival", "beta2_reproduction"}:
-            scale = max(0.005, abs(base) * 0.5)
-            out[k] = base + random.uniform(-scale, scale)
-        elif k in {"beta_survival", "beta_reproduction"}:
-            scale = max(0.05, abs(base) * 0.5)
-            out[k] = base + random.uniform(-scale, scale)
-        elif k in {
-            "h_survival", "h_reproduction",
-            "k_crowd_survival", "k_crowd_reproduction",
-            "crowd_half_survival", "crowd_half_reproduction",
-            "crowd_hill_survival", "crowd_hill_reproduction",
-        }:
-            out[k] = logmul_positive(base if base > 0 else 1.0, log10_span)
-        elif k in {"crowd_threshold_survival", "crowd_threshold_reproduction"}:
-            scale = max(1.0, abs(base) * 0.5)
-            out[k] = base + random.uniform(-scale, scale)
-        elif k == "leaf_offset":
-            out[k] = base + random.uniform(-200.0, 200.0)
-        elif k == "reproduction_cost":
-            out[k] = base + random.uniform(-0.25, 0.25)
-        else:
-            out[k] = base
-        out[k] = coerce_model_param(k, out[k], param_constraints)
-    return out
-
-
 def fixed_axis_limits_from_observed(training_diameters: np.ndarray, bins: int = 30) -> dict:
     obs = np.asarray(training_diameters, dtype=float)
     obs = obs[np.isfinite(obs)]
@@ -712,7 +488,7 @@ def tussock_model(
     sim_time = int(cp.get("Tussock Model", "nyears"))
     mode_flag = 1 if output_mode.lower().startswith("s") else 0
     cpp_input = f"{sim_time}\n{num_sims}\n{Path(output_dir)}\n{num_threads}\n{mode_flag}\n"
-    exe = os.path.abspath(os.path.join("model", "tussock_model"))
+    exe = str(Path(project_root) / "model" / "tussock_model")
     if not os.path.exists(exe):
         raise FileNotFoundError(f"Expected binary not found: {exe}")
     env = os.environ.copy()
@@ -797,7 +573,7 @@ def tiller_count_diameter_joint_loss(
     sim_df: pd.DataFrame,
     observed_df: pd.DataFrame,
 ) -> tuple[float, int]:
-    """Match the empirical joint distribution of diameter and living tillers.
+    """Match the empirical joint distribution of connected diameter and living tillers in the main component.
     The two coordinates are standardized by the observed standard deviations,
     so diameter and tiller count contribute comparably. Overflowed simulations
     are deliberately retained at the state where they stopped, so explosive
@@ -817,7 +593,7 @@ def tiller_count_diameter_joint_loss(
     ).dropna()
     obs = obs[(obs["d"] > 0.0) & (obs["N_alive"] > 0.0)]
     final_diameter = pd.to_numeric(sim_df["final_diameter"], errors="coerce")
-    alive_final = pd.to_numeric(sim_df["alive_final"], errors="coerce")
+    alive_final = pd.to_numeric(sim_df["alive_final_connected"], errors="coerce")
     valid_sim = (
         final_diameter.notna()
         & np.isfinite(final_diameter)
@@ -826,7 +602,7 @@ def tiller_count_diameter_joint_loss(
         & np.isfinite(alive_final)
         & (alive_final > 0.0)
     )
-    sim = sim_df.loc[valid_sim, ["final_diameter", "alive_final"]].copy()
+    sim = sim_df.loc[valid_sim, ["final_diameter", "alive_final_connected"]].copy()
     sim.columns = ["d", "N_alive"]
     sim = sim.apply(pd.to_numeric, errors="coerce").dropna()
     if obs.empty or sim.empty:
@@ -854,17 +630,22 @@ def read_sim_summaries(sim_outdir: str | Path, num_sims: int) -> pd.DataFrame:
             "extinct_t": -1,
             "missing_year": 1,
             "alive_final": 0,
+            "alive_final_connected": 0,
             "LeafArea": np.nan
         })
     dfs = []
     for i in range(num_sims):
         fn = summary_dir / f"summary_{i}.csv"
         if fn.exists():
-            dfs.append(pd.read_csv(fn))
+            frame = pd.read_csv(fn)
+            required = {"final_diameter_all", "alive_final_connected", "n_mechanical_connected", "n_connected_components", "largest_component_fraction"}
+            if not required.issubset(frame.columns):
+                raise ValueError(f"Old simulator summary {fn}; rebuild connected-diameter model and use a fresh sweep.")
+            dfs.append(frame)
     if not dfs:
         return pd.DataFrame(columns=[
             "sim_id", "final_t", "final_diameter", "alive_y", "rmax_y",
-            "overflow_t", "extinct_t", "missing_year", "alive_final", "LeafArea"
+            "overflow_t", "extinct_t", "missing_year", "alive_final", "alive_final_connected", "LeafArea"
         ])
     df = pd.concat(dfs, ignore_index=True)
     df = df.drop_duplicates(subset=["sim_id"], keep="last").set_index("sim_id").reindex(range(num_sims)).reset_index()
@@ -874,6 +655,7 @@ def read_sim_summaries(sim_outdir: str | Path, num_sims: int) -> pd.DataFrame:
     df["missing_year"] = df["missing_year"].fillna(1).astype(int)
     df["alive_y"] = df["alive_y"].fillna(0).astype(int)
     df["alive_final"] = df["alive_final"].fillna(0).astype(int)
+    df["alive_final_connected"] = df["alive_final_connected"].fillna(0).astype(int)
     df["rmax_y"] = df["rmax_y"].fillna(np.inf)
     df["final_diameter"] = pd.to_numeric(df["final_diameter"], errors="coerce")
     df["overflow_t"] = df["overflow_t"].fillna(-1).astype(int)
@@ -1301,6 +1083,7 @@ def pycma_optimize(f, x0, sigma0, max_evals, tol_f, tol_x, project_fn,
         opts["bounds"] = bounds
     if seed is not None:
         opts["seed"] = int(seed)
+    import cma
     es = cma.CMAEvolutionStrategy(x0.tolist(), sigma0, opts)
     best_x = x0.copy()
     best_f = float(initial_loss)
@@ -1392,58 +1175,23 @@ class OptimizationCoordinate:
 
 
 def build_normalized_coordinates(active_params, param_constraints, mechanisms):
-    """Use numerical scales, not new biological bounds or priors.
-
-    Bounded positive parameters span six optimizer units in log space.
-    Nonnegative crowding with a zero bound uses log1p so zero is representable.
-    Beta scales reflect the existing form-specific initialization ranges.
-    With sigma=0.5, leaf_offset has an initial physical SD of 50 units.
-    """
+    """Log radii; linear bounded effect coefficients; no extra shape parameters."""
     coords = []
     defaults = default_parameter_values()
     for name in active_params:
         c = param_constraints.get(name, ParameterConstraint())
         lo, hi = c.lower, c.upper
-        if lo is not None and hi is not None and lo >= hi:
-            raise ValueError(f"Active parameter {name} needs lower < upper; disable fixed parameters instead.")
-        process = "survival" if name.endswith("survival") else "reproduction"
-        crowd_form = getattr(mechanisms, f"crowding_{process}_form", "linear")
-        radial_form = getattr(mechanisms, f"spatial_{process}_form", "linear")
-        kind = "linear"
-        reference = {"quadratic": 1e-7, "hill": 1e-3}.get(crowd_form, 1e-4)
-        positive = name.startswith(("h_", "crowd_half_", "crowd_hill_", "k_crowd_"))
-        if positive and lo is not None and lo >= 0:
-            if name.startswith("k_crowd_") and lo <= 1e-12:
-                kind = "log1p"
-            elif lo > 0:
-                kind = "log"
-            else:
-                kind = "log1p"
-        def transform(v):
-            if kind == "log":
-                return math.log(v)
-            if kind == "log1p":
-                return math.log1p(v / reference)
-            return float(v)
-        if kind != "linear":
-            if lo is not None and hi is not None:
-                a, b = transform(lo), transform(hi)
-                center, scale = (a + b) / 2.0, (b - a) / 6.0
-            else:
-                center, scale = transform(max(defaults[name], lo or 0.0)), 1.0
-        elif name == "leaf_offset":
-            center, scale = 0.0, 100.0
-        elif name.startswith("beta2_"):
-            center, scale = 0.0, 0.01
-        elif name.startswith("beta_"):
-            center = 0.0
-            scale = {"linear": 0.1, "quadratic": 0.01, "exponential": 1.0,
-                     "full_quadratic": 0.1, "radial_hinge": 0.1}.get(radial_form, 2.5)
-        elif lo is not None and hi is not None:
-            center, scale = (lo + hi) / 2.0, (hi - lo) / 6.0
+        if lo is None or hi is None or not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+            raise ValueError(f"Active local parameter {name} requires finite ordered bounds")
+        kind = "log" if name.endswith("_radius_cm") else "linear"
+        if kind == "log":
+            if lo <= 0: raise ValueError(f"{name} needs positive lower bound")
+            a,b = math.log(lo),math.log(hi)
         else:
-            center, scale = defaults[name], max(abs(defaults[name]), 1.0)
-        coords.append(OptimizationCoordinate(name, kind, center, scale, lo, hi, reference))
+            a,b = lo,hi
+        center,scale = (a+b)/2,(b-a)/6
+        if name == "leaf_offset": center,scale = 0.0,100.0
+        coords.append(OptimizationCoordinate(name,kind,center,scale,lo,hi,1.0))
     return coords
 
 
@@ -1728,7 +1476,15 @@ def run_one_fit_set(set_idx: int,
             x0 = project_vec(params_to_x(best_init_params))
             sigma0 = run_settings.optimization.cma_sigma
             remaining_budget = max(0, run_settings.optimization.max_evals - eval_label)
-            if remaining_budget > 0 and x0.size > 0:
+            if remaining_budget > 0 and x0.size == 1:
+                # CMA-ES is designed for multivariate covariance adaptation.
+                # The all-null control only fits leaf_offset: use a bounded
+                # deterministic grid with the same evaluation budget instead.
+                lo, hi = cma_bounds[0][0], cma_bounds[1][0]
+                values = np.linspace(lo, hi, remaining_budget) if remaining_budget > 1 else [(lo+hi)/2]
+                for value in values:
+                    objective_vec(np.array([value],dtype=float))
+            elif remaining_budget > 0 and x0.size > 1:
                 best_x, _, _ = pycma_optimize(
                     objective_vec,
                     x0,
@@ -1798,6 +1554,8 @@ def main():
         site_list = run_settings.sites
     output_root = Path(run_settings.paths.output_dir).resolve()
     group_root = output_root / run_settings.paths.subdir
+    if group_root.exists() and any(group_root.iterdir()):
+        raise FileExistsError(f"Existing fit directory {group_root}; move it aside before rerunning.")
     group_root.mkdir(parents=True, exist_ok=True)
     seed = run_settings.resampling.random_seed
     if seed is None:

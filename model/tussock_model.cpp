@@ -13,6 +13,8 @@
 #include <limits>
 #include <limits.h>
 #include <mutex>
+#include <map>
+#include <iomanip>
 #include <optional>
 #include <random>
 #include <sstream>
@@ -231,46 +233,120 @@ struct OverlapStats {
     double ms = 0.0;
 };
 
+// Local feedbacks replace radial demographic predictors and neighbor counts.
+// Curasi et al. (2023), doi:10.1111/nph.18751; data doi:10.5281/zenodo.6896732:
+// motivates the study of tiller density and root necromass, not these particular
+// local response curves or bounds. These are explicit hypotheses.
+enum class LocalForm { none, linear, quadratic, logarithmic };
 struct MechanismConfig {
-    bool use_crowding_survival = false;
-    bool use_crowding_reproduction = false;
-    double crowding_radius_cm = 2.0;
-    std::string spatial_survival_form = "none";
-    std::string spatial_reproduction_form = "none";
-    // H3 crowding-shape models. Supported values:
-    // none, linear, quadratic, hinge, hill.
-    std::string crowding_survival_form = "linear";
-    std::string crowding_reproduction_form = "linear";
+    LocalForm competition_survival_form = LocalForm::none;
+    LocalForm competition_reproduction_form = LocalForm::none;
+    LocalForm necromass_survival_form = LocalForm::none;
+    LocalForm necromass_reproduction_form = LocalForm::none;
+    // Legacy reference count (11 at radius 2 cm) times median leaf area / area.
+    // Approximate reference, not a measured local leaf area density.
+    double competition_reference = 11.0 * (Tiller::FOOTPRINT_REFERENCE_LEAF_AREA_MM2 / Tiller::MM2_PER_CM2) / (4.0 * 3.14159265358979323846);
+    // Exploratory reference, g root necromass per cm2, not empirical calibration.
+    double necromass_reference = 1.0;
     std::string reproduction_cost_form = "none";
 };
 
+// Footprint connectivity is measured in XY, not by parentage or root mass.
+// Fixed 0.01 cm (0.1 mm) gap tolerance; not a fitted demographic parameter.
+static constexpr double CONNECTED_GAP_CM = 0.01;
+struct ConnectedGeometry {
+    double diameter = 0.0;
+    double diameter_all = 0.0;
+    int n_components = 0;
+    int n_connected = 0;
+    int n_alive_connected = 0;
+    double largest_component_fraction = 0.0;
+    std::vector<unsigned char> main_component;
+};
+
+static ConnectedGeometry measure_connected_geometry(const std::vector<Tiller>& tillers) {
+    ConnectedGeometry out;
+    const int n = static_cast<int>(tillers.size());
+    out.main_component.assign(n, 0);
+    std::vector<int> parent(n), count(n, 0), live(n, 0);
+    double max_radius = 0.0;
+    int mechanical = 0;
+    for (int i=0; i<n; ++i) {
+        parent[i] = i;
+        const double r = tillers[i].getEffectiveFootprintRadius();
+        if (r <= 0.0) continue;
+        max_radius = std::max(max_radius, r);
+        count[i] = 1;
+        live[i] = tillers[i].getStatus() == 1;
+        ++mechanical;
+    }
+    if (!mechanical) return out;
+    // Each potential contact is in the same cell or one of eight neighbors.
+    const double cell_width = 2.0 * max_radius + CONNECTED_GAP_CM;
+    auto cell = [&](double x) { return static_cast<int>(std::floor(x / cell_width)); };
+    auto root = [&](int i) {
+        while (parent[i] != i) { parent[i] = parent[parent[i]]; i = parent[i]; }
+        return i;
+    };
+    std::unordered_map<std::uint64_t, std::vector<int>> grid;
+    grid.reserve(mechanical);
+    for (int i=0; i<n; ++i) {
+        const auto& t = tillers[i];
+        const double r = t.getEffectiveFootprintRadius();
+        if (r <= 0.0) continue;
+        const int cx = cell(t.getX()), cy = cell(t.getY());
+        for (int dx=-1; dx<=1; ++dx) for (int dy=-1; dy<=1; ++dy) {
+            auto it = grid.find(cell_key(cx+dx, cy+dy));
+            if (it == grid.end()) continue;
+            for (int j : it->second) {
+                const auto& u = tillers[j];
+                const double x = t.getX()-u.getX(), y = t.getY()-u.getY();
+                const double reach = r + u.getEffectiveFootprintRadius() + CONNECTED_GAP_CM;
+                if (x*x+y*y > reach*reach) continue;
+                int a = root(i), b = root(j);
+                if (a == b) continue;
+                if (count[a] < count[b]) std::swap(a,b);
+                parent[b] = a; count[a] += count[b]; live[a] += live[b];
+            }
+        }
+        grid[cell_key(cx,cy)].push_back(i);
+    }
+    int best = -1, largest = 0;
+    // Select the largest living-bearing component, or largest dead component
+    // if extinct. Tie-break by living count then earliest root index.
+    for (int i=0; i<n; ++i) {
+        if (parent[i] != i || count[i] == 0) continue;
+        ++out.n_components;
+        largest = std::max(largest, count[i]);
+        if (best < 0 || (live[i]>0 && live[best]==0) ||
+            ((live[i]>0)==(live[best]>0) &&
+             (count[i]>count[best] || (count[i]==count[best] && live[i]>live[best])))) best=i;
+    }
+    out.n_connected = count[best]; out.n_alive_connected = live[best];
+    out.largest_component_fraction = static_cast<double>(largest)/mechanical;
+    std::vector<Tiller> connected;
+    connected.reserve(out.n_connected);
+    for (int i=0; i<n; ++i) {
+        if (tillers[i].getEffectiveFootprintRadius()>0.0 && root(i)==best) {
+            out.main_component[i]=1; connected.push_back(tillers[i]);
+        }
+    }
+    out.diameter_all = calculate_robust_tussock_diameter(tillers);
+    out.diameter = connected.size()==tillers.size() ? out.diameter_all : calculate_robust_tussock_diameter(connected);
+    return out;
+}
+
 struct ModelParams {
-    // Radial effects are additive on the IPM linear-predictor (logit) scale.
-    // beta and beta2 may be positive or negative. h is a positive fitted
-    // distance scale for log, saturating, exponential, Gaussian and hinge forms.
-    //
-    // Crowding effects are also additive on the logit scale. With the default
-    // linear crowding form, k_crowd >= 0 and each additional living neighbor
-    // contributes -k_crowd to the linear predictor relative to a reference
-    // density. Each additional neighbor multiplies odds by exp(-k_crowd).
-    double beta_survival = 0.0;
-    double beta2_survival = 0.0;
-    double h_survival = 5.0;
-    double beta_reproduction = 0.0;
-    double beta2_reproduction = 0.0;
-    double h_reproduction = 5.0;
-    double k_crowd_survival = 0.0;
-    double k_crowd_reproduction = 0.0;
-    // Hinge crowding threshold, in living neighbors inside crowding_radius_cm.
-    double crowd_threshold_survival = 5.0;
-    double crowd_threshold_reproduction = 5.0;
-    // Hill half-saturation (neighbor count) and Hill exponent.
-    double crowd_half_survival = 5.0;
-    double crowd_half_reproduction = 5.0;
-    double crowd_hill_survival = 2.0;
-    double crowd_hill_reproduction = 2.0;
     double leaf_offset = 0.0;
     double reproduction_cost = 0.0;
+    double competition_radius_cm = 2.0;
+    double necromass_radius_cm = 2.0;
+    // Positive k reduces odds; signed beta permits facilitation or inhibition.
+    // Coefficients equal the magnitude/signed log odds change from x=1 to x=2.
+    double k_competition_survival = 0.0;
+    double k_competition_reproduction = 0.0;
+    double beta_necromass_survival = 0.0;
+    double beta_necromass_reproduction = 0.0;
 };
 
 struct SimSummary {
@@ -1119,40 +1195,141 @@ static int count_alive_neighbors_at_position(const std::vector<Tiller>& tillers,
     return count;
 }
 
-static std::vector<int> compute_local_crowding_alive(const std::vector<Tiller>& tillers, double R) {
-    const double R2 = R * R;
-    const double CELL = R;
-    std::vector<int> crowd(tillers.size(), 0);
-    if (tillers.size() < 2) return crowd;
-    std::unordered_map<std::int64_t, std::vector<int>> grid;
-    grid.reserve(tillers.size() * 2);
-    auto cell_of = [&](double x, double y) -> std::pair<int, int> {
-        return {static_cast<int>(std::floor(x / CELL)), static_cast<int>(std::floor(y / CELL))};
+// Anchored 2D root necromass: grid stores grams per cell (not g/cm^3).
+// Disk rasterization uses centers of 0.05 cm cells; each deposition is
+// normalized by its exact raster cell count, so mass is conserved. No depth.
+// Row-range additions + prefix sums avoid visiting every cell for every focal
+// tiller. Grid coordinates never change after deposition, even during jostling.
+class RootNecromassGrid {
+public:
+    static constexpr double CELL_CM = 0.05;
+    static constexpr double CELL_AREA_CM2 = CELL_CM * CELL_CM;
+    static constexpr double PI = 3.14159265358979323846;
+private:
+    struct Row {
+        int lo=0;
+        std::vector<double> mass, delta, prefix;
+        void ensure(int a,int b) {
+            if (mass.empty()) {
+                lo=a; mass.assign(b-a+1,0.0); delta.assign(mass.size()+1,0.0); return;
+            }
+            int hi=lo+static_cast<int>(mass.size())-1;
+            if(a>=lo && b<=hi) return;
+            int nlo=std::min(a,lo), nhi=std::max(b,hi);
+            std::vector<double> m(nhi-nlo+1,0.0), d(m.size()+1,0.0);
+            std::copy(mass.begin(),mass.end(),m.begin()+(lo-nlo));
+            std::copy(delta.begin(),delta.end(),d.begin()+(lo-nlo));
+            lo=nlo; mass.swap(m); delta.swap(d);
+        }
+        void add(int a,int b,double v) {
+            ensure(a,b); delta[a-lo]+=v; delta[b-lo+1]-=v;
+        }
+        void advance(double decay) {
+            prefix.resize(mass.size()+1); prefix[0]=0.0;
+            double d=0.0;
+            for(std::size_t i=0;i<mass.size();++i) {
+                d+=delta[i]; mass[i]=std::max(0.0,mass[i]*decay+d);
+                prefix[i+1]=prefix[i]+mass[i];
+            }
+            std::fill(delta.begin(),delta.end(),0.0);
+        }
+        double sum(int a,int b) const {
+            int l=std::max(0,a-lo), h=std::min(static_cast<int>(mass.size()),b-lo+1);
+            return h>l ? prefix[h]-prefix[l] : 0.0;
+        }
     };
-    for (int i = 0; i < static_cast<int>(tillers.size()); ++i) {
-        if (tillers[i].getStatus() != 1) continue;
-        auto [cx, cy] = cell_of(tillers[i].getX(), tillers[i].getY());
-        grid[cell_key(cx, cy)].push_back(i);
+    // Ordered rows permit fast iteration over occupied y range and deterministic IO.
+    std::map<int,Row> rows;
+    struct Span { int y,a,b; };
+    static std::pair<int,int> xspan(double x,double y,double r,int iy) {
+        double dy=(iy+0.5)*CELL_CM-y;
+        double half=std::sqrt(std::max(0.0,r*r-dy*dy));
+        return {static_cast<int>(std::ceil((x-half)/CELL_CM-0.5)),
+                static_cast<int>(std::floor((x+half)/CELL_CM-0.5))};
     }
-    for (int i = 0; i < static_cast<int>(tillers.size()); ++i) {
-        if (tillers[i].getStatus() != 1) continue;
-        auto [cx, cy] = cell_of(tillers[i].getX(), tillers[i].getY());
-        int count = 0;
-        for (int dx = -1; dx <= 1; ++dx) {
-            for (int dy = -1; dy <= 1; ++dy) {
-                auto it = grid.find(cell_key(cx + dx, cy + dy));
-                if (it == grid.end()) continue;
-                for (int j : it->second) {
-                    if (j == i) continue;
-                    double ddx = tillers[i].getX() - tillers[j].getX();
-                    double ddy = tillers[i].getY() - tillers[j].getY();
-                    if (ddx * ddx + ddy * ddy <= R2) count++;
-                }
+    static int ymin(double y,double r) { return static_cast<int>(std::ceil((y-r)/CELL_CM-0.5)); }
+    static int ymax(double y,double r) { return static_cast<int>(std::floor((y+r)/CELL_CM-0.5)); }
+    template<class T> static void write(std::ofstream& out,const T& v) {
+        out.write(reinterpret_cast<const char*>(&v),sizeof(v));
+    }
+public:
+    void deposit(double x,double y,double radius,double grams) {
+        if(!(grams>0)) return;
+        std::vector<Span> spans; spans.reserve(2+static_cast<int>(2*radius/CELL_CM));
+        long long n=0;
+        for(int iy=ymin(y,radius);iy<=ymax(y,radius);++iy) {
+            auto [a,b]=xspan(x,y,radius,iy);
+            if(b>=a) { spans.push_back({iy,a,b}); n+=b-a+1; }
+        }
+        if(!n) { // Defensive: smaller-than-cell footprints still conserve mass.
+            int ix=static_cast<int>(std::floor(x/CELL_CM)), iy=static_cast<int>(std::floor(y/CELL_CM));
+            rows[iy].add(ix,ix,grams); return;
+        }
+        const double v=grams/static_cast<double>(n);
+        for(auto span:spans) rows[span.y].add(span.a,span.b,v);
+    }
+    // Advance exactly once each year: decay old cells, then add new inputs.
+    void advance(double decay) { for(auto& entry:rows) entry.second.advance(decay); }
+    double density(double x,double y,double radius) const {
+        double total=0.0;
+        auto it=rows.lower_bound(ymin(y,radius)); const int hi=ymax(y,radius);
+        for(;it!=rows.end() && it->first<=hi;++it) {
+            auto [a,b]=xspan(x,y,radius,it->first);
+            if(b>=a) total+=it->second.sum(a,b);
+        }
+        return total/(PI*radius*radius);
+    }
+    double totalMass() const {
+        double m=0.0; for(const auto& entry:rows) if(!entry.second.prefix.empty()) m+=entry.second.prefix.back(); return m;
+    }
+    // Compact terminal snapshot: little-endian Linux binary, fixed cell width,
+    // row spans of float32 areal density. No per-year raster file during fitting.
+    void save(const std::string& path,int year) const {
+        std::ofstream out(path,std::ios::binary|std::ios::trunc);
+        out.write("NECRO001",8); write(out,CELL_CM); write(out,static_cast<std::int32_t>(year));
+        write(out,static_cast<std::uint32_t>(rows.size()));
+        for(const auto& entry:rows) {
+            const auto& row=entry.second;
+            write(out,static_cast<std::int32_t>(entry.first)); write(out,static_cast<std::int32_t>(row.lo));
+            write(out,static_cast<std::uint32_t>(row.mass.size()));
+            for(double m:row.mass) write(out,static_cast<float>(m/CELL_AREA_CM2));
+        }
+        out.flush(); if(!out) throw std::runtime_error("Cannot write necromass snapshot: "+path);
+    }
+};
+
+// Beginning-of-year competition: living leaf area in cm^2 per cm^2, excludes self.
+// The full circular denominator is retained even near the edge.
+static std::vector<double> compute_local_competition(
+        const std::vector<Tiller>& tillers, double radius) {
+    const double r2 = radius * radius;
+    const double area = 3.14159265358979323846 * r2;
+    struct Source { double x, y, mass; std::size_t index; };
+    std::unordered_map<std::uint64_t, std::vector<Source>> grid;
+    auto cell = [&](double x) { return static_cast<int>(std::floor(x / radius)); };
+    auto add = [&](const Tiller& t, std::size_t index) {
+        const double mass = t.getStatus() ? t.getLeafArea() / Tiller::MM2_PER_CM2 : 0.0;
+        if (mass > 0.0) grid[cell_key(cell(t.getX()), cell(t.getY()))].push_back({t.getX(),t.getY(),mass,index});
+    };
+    for (std::size_t i=0; i<tillers.size(); ++i) add(tillers[i],i);
+    std::vector<double> result(tillers.size(), 0.0);
+    for (std::size_t i=0; i<tillers.size(); ++i) {
+        const auto& t=tillers[i];
+        if (!t.getStatus()) continue;
+        const int cx=cell(t.getX()), cy=cell(t.getY());
+        double sum=0.0;
+        for (int dx=-1;dx<=1;++dx) for(int dy=-1;dy<=1;++dy) {
+            auto it=grid.find(cell_key(cx+dx,cy+dy));
+            if(it==grid.end()) continue;
+            for(const auto& j:it->second) {
+                if (j.index==i) continue;
+                const double x=t.getX()-j.x,y=t.getY()-j.y;
+                if(x*x+y*y<=r2) sum+=j.mass;
             }
         }
-        crowd[i] = count;
+        result[i]=sum/area;
     }
-    return crowd;
+    return result;
 }
 
 void readFromFile(const std::string& filename, ModelParams& p) {
@@ -1160,7 +1337,7 @@ void readFromFile(const std::string& filename, ModelParams& p) {
     if (!inputFile.is_open()) {
         std::lock_guard<std::mutex> lk(g_print_mutex);
         std::cerr << "Unable to open file: " << filename << "\n";
-        return;
+        throw std::runtime_error("Missing parameter file: " + filename);
     }
     std::unordered_map<std::string, double> kv;
     std::string line;
@@ -1176,22 +1353,20 @@ void readFromFile(const std::string& filename, ModelParams& p) {
     auto set_if = [&](const char* key, double& ref) {
         if (kv.count(key)) ref = kv[key];
     };
-    set_if("beta_survival", p.beta_survival);
-    set_if("beta2_survival", p.beta2_survival);
-    set_if("h_survival", p.h_survival);
-    set_if("beta_reproduction", p.beta_reproduction);
-    set_if("beta2_reproduction", p.beta2_reproduction);
-    set_if("h_reproduction", p.h_reproduction);
-    set_if("k_crowd_survival", p.k_crowd_survival);
-    set_if("k_crowd_reproduction", p.k_crowd_reproduction);
-    set_if("crowd_threshold_survival", p.crowd_threshold_survival);
-    set_if("crowd_threshold_reproduction", p.crowd_threshold_reproduction);
-    set_if("crowd_half_survival", p.crowd_half_survival);
-    set_if("crowd_half_reproduction", p.crowd_half_reproduction);
-    set_if("crowd_hill_survival", p.crowd_hill_survival);
-    set_if("crowd_hill_reproduction", p.crowd_hill_reproduction);
     set_if("leaf_offset", p.leaf_offset);
     set_if("reproduction_cost", p.reproduction_cost);
+    set_if("competition_radius_cm", p.competition_radius_cm);
+    set_if("necromass_radius_cm", p.necromass_radius_cm);
+    set_if("k_competition_survival", p.k_competition_survival);
+    set_if("k_competition_reproduction", p.k_competition_reproduction);
+    set_if("beta_necromass_survival", p.beta_necromass_survival);
+    set_if("beta_necromass_reproduction", p.beta_necromass_reproduction);
+    for (double v : {p.competition_radius_cm, p.necromass_radius_cm})
+        if (!std::isfinite(v) || v <= 0.0) throw std::runtime_error("Invalid local interaction radius");
+    for (double v : {p.k_competition_survival, p.k_competition_reproduction})
+        if (!std::isfinite(v) || v < 0.0) throw std::runtime_error("Invalid competition coefficient");
+    for (double v : {p.leaf_offset,p.beta_necromass_survival,p.beta_necromass_reproduction})
+        if (!std::isfinite(v)) throw std::runtime_error("Non-finite local model parameter");
     if (!std::isfinite(p.reproduction_cost) || p.reproduction_cost < 0.0) {
         throw std::runtime_error("reproduction_cost must be finite and nonnegative");
     }
@@ -1237,172 +1412,32 @@ static inline double reproduction_ipm_logit(const Tiller& t) {
     return b0 + b1 * A + b2 * A * A;
 }
 
-static inline std::string canonical_radial_form(std::string form) {
-    form = trim(form);
-    std::transform(form.begin(), form.end(), form.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (form == "log" || form == "logarithmic") return "logarithmic";
-    if (form == "sat" || form == "saturating" || form == "hyperbolic") return "saturating";
-    if (form == "exp" || form == "exponential") return "exponential";
-    if (form.empty()) return "none";
-    return form;
+// One coefficient per response. Center at reference density x=1 and
+// scale to f(2)=1, so beta is a log odds ratio for doubling reference density.
+// Shapes are hypotheses, not functions fitted by Curasi or Fetcher.
+static inline double local_response(LocalForm form, double x) {
+    switch (form) {
+        case LocalForm::none: return 0.0;
+        case LocalForm::linear: return x-1.0;
+        case LocalForm::quadratic: return (x*x-1.0)/3.0;
+        case LocalForm::logarithmic: return (std::log1p(x)-std::log(2.0))/std::log(1.5);
+    }
+    throw std::runtime_error("Invalid local form");
 }
-
-static inline bool is_valid_radial_form(const std::string& form) {
-    const std::string f = canonical_radial_form(form);
-    return f == "none"
-        || f == "linear"
-        || f == "quadratic"
-        || f == "logarithmic"
-        || f == "saturating"
-        || f == "exponential"
-        || f == "full_quadratic"
-        || f == "centered_gaussian"
-        || f == "radial_hinge";
-}
-
-// Additive radial effect on the logit scale. Radius r is always in raw cm.
-// beta is signed; monotonic forms follow its sign. Nonmonotonic forms
-// may change direction with radius. beta2 is the signed quadratic coefficient.
-// All non-null forms satisfy g(0) = 0, so the empirical IPM baseline is
-// unchanged at the origin. h is fitted rather than tied to a target tussock size.
-static inline double radial_logit_effect(const std::string& form,
-                                         double beta,
-                                         double h,
-                                         double r,
-                                         double beta2 = 0.0) {
-    const std::string f = canonical_radial_form(form);
-    const double rr = std::max(0.0, r);
-    if (f == "none") return 0.0;
-    if (f == "linear") return beta * rr;
-    if (f == "quadratic") return beta * rr * rr;
-    if (f == "full_quadratic") return beta * rr + beta2 * rr * rr;
-    const double hh = std::max(1e-6, std::abs(h));
-    if (f == "centered_gaussian") {
-        const double x = (rr - hh) / hh;
-        return beta * (std::exp(-x * x) - std::exp(-1.0));
-    }
-    if (f == "radial_hinge") return beta * std::max(0.0, rr - hh);
-    if (f == "logarithmic") {
-        return beta * std::log1p(rr / hh);
-    }
-    if (f == "saturating") {
-        return beta * rr / (hh + rr);
-    }
-    if (f == "exponential") {
-        // Limit the exponent for numerical safety. Values this large already
-        // correspond to effectively deterministic probabilities after logistic().
-        const double x = std::min(rr / hh, 40.0);
-        return beta * std::expm1(x);
-    }
-    // Invalid forms are rejected while reading the config; this is defensive.
-    return 0.0;
-}
-
-// -------------------------------------------------------------------------
-// H3 crowding functional forms
-// -------------------------------------------------------------------------
-// Raw crowding effects are additive penalties on the IPM logit scale.
-// The centered wrapper subtracts the raw effect at reference crowding.
-// Both use the number of living neighbors inside crowding_radius_cm.
-//
-// linear:    -k * N
-// quadratic: -k * N^2
-// hinge:     -k * max(0, N - threshold)
-// hill:      -k * N^h / (K^h + N^h)
-//
-// For Hill crowding, k is the maximum logit penalty, K is the neighbor count
-// giving half of that maximum penalty, and h controls transition steepness.
-static inline std::string canonical_crowding_form(std::string form) {
-    form = trim(form);
-    std::transform(form.begin(), form.end(), form.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (form.empty()) return "linear";
-    if (form == "threshold") return "hinge";
-    if (form == "sigmoid" || form == "sigmoidal") return "hill";
-    return form;
-}
-
-static inline bool is_valid_crowding_form(const std::string& form) {
-    const std::string f = canonical_crowding_form(form);
-    return f == "none"
-        || f == "linear"
-        || f == "quadratic"
-        || f == "hinge"
-        || f == "hill";
-}
-
-static inline double raw_crowding_logit_effect(
-    const std::string& form,
-    double nnbr,
-    double k_crowd,
-    double threshold,
-    double half_saturation,
-    double hill_exponent
-) {
-    if (nnbr <= 0 || !std::isfinite(k_crowd) || k_crowd <= 0.0) {
-        return 0.0;
-    }
-    const std::string f = canonical_crowding_form(form);
-    if (f == "none") return 0.0;
-    const double n = static_cast<double>(nnbr);
-    if (f == "linear") {
-        return -k_crowd * n;
-    }
-    if (f == "quadratic") {
-        return -k_crowd * n * n;
-    }
-    if (f == "hinge") {
-        const double t = std::max(0.0, threshold);
-        return -k_crowd * std::max(0.0, n - t);
-    }
-    if (f == "hill") {
-        const double K = std::max(1e-9, half_saturation);
-        const double h = std::max(1e-6, hill_exponent);
-        // Stable Hill fraction: 1 / (1 + (K/N)^h).  Use logs and clamp the
-        // exponent so very steep fitted curves cannot overflow.
-        const double log_ratio = h * (std::log(K) - std::log(n));
-        double frac = 0.0;
-        if (log_ratio >= 40.0) {
-            frac = 0.0;
-        } else if (log_ratio <= -40.0) {
-            frac = 1.0;
-        } else {
-            frac = 1.0 / (1.0 + std::exp(log_ratio));
-        }
-        return -k_crowd * frac;
-    }
-    return 0.0;
-}
-
-// Reference density estimated from Curasi et al.'s ideal packing model
-// and living tiller fraction: 11 living neighbors within a 2 cm radius.
-// Scale with neighborhood area, not radius.
-static inline double reference_crowding(double radius_cm) {
-    return 11.0 * std::pow(radius_cm / 2.0, 2.0);
-}
-
-static inline double crowding_logit_effect(
-    const std::string& form,
-    int nnbr,
-    double k_crowd,
-    double threshold,
-    double half_saturation,
-    double hill_exponent,
-    double radius_cm
-) {
-    return raw_crowding_logit_effect(
-        form, nnbr, k_crowd, threshold, half_saturation, hill_exponent
-    ) - raw_crowding_logit_effect(
-        form, reference_crowding(radius_cm), k_crowd,
-        threshold, half_saturation, hill_exponent
-    );
+static inline LocalForm parse_local_form(std::string form) {
+    form=trim(form);
+    std::transform(form.begin(),form.end(),form.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
+    if(form=="none") return LocalForm::none;
+    if(form=="linear") return LocalForm::linear;
+    if(form=="quadratic") return LocalForm::quadratic;
+    if(form=="logarithmic" || form=="log") return LocalForm::logarithmic;
+    throw std::runtime_error("Unknown local feedback form: "+form);
 }
 
 // Fetcher, N. (1983). Optimal life-history characteristics and vegetative demography in Eriophorum vaginatum. Journal of Ecology 71(2):561-570. DOI: 10.2307/2259734.
 // Estimated survival costs of daughter production increased with age; the causal mechanism was not established. These alternative survival multipliers are hypotheses, not empirically fitted cost functions.
 // The reference age (4 years) is a numerical normalization, not an estimated cost parameter.
-// Apply once at the next annual survival step, after the existing IPM/radial/crowding effects.
+// Apply once at the next annual survival step, after the existing IPM/local feedback effects.
 static inline double reproductive_cost_multiplier(const Tiller& t,
                                                   const std::string& form,
                                                   double cost) {
@@ -1416,120 +1451,36 @@ static inline double reproductive_cost_multiplier(const Tiller& t,
     throw std::runtime_error("Unknown reproduction_cost_form: " + form);
 }
 
-static inline double survival_probability(const Tiller& t,
-                                           const ModelParams& p,
-                                           const std::string& radial_form,
-                                           bool use_crowding,
-                                           const std::string& crowding_form,
-                                           int local_crowding,
-                                           double radius_cm) {
-    double eta =
-        survival_ipm_logit(t)
-        + radial_logit_effect(
-            radial_form,
-            p.beta_survival,
-            p.h_survival,
-            calculater0(t),
-            p.beta2_survival
-        );
-    if (use_crowding) {
-        eta += crowding_logit_effect(
-            crowding_form,
-            local_crowding,
-            p.k_crowd_survival,
-            p.crowd_threshold_survival,
-            p.crowd_half_survival,
-            p.crowd_hill_survival,
-            radius_cm
-        );
-    }
+static inline double survival_probability(const Tiller& t, const ModelParams& p,
+        const MechanismConfig& cfg, double competition, double necromass) {
+    const double eta = survival_ipm_logit(t)
+        - p.k_competition_survival * local_response(cfg.competition_survival_form,competition/cfg.competition_reference)
+        + p.beta_necromass_survival * local_response(cfg.necromass_survival_form,necromass/cfg.necromass_reference);
     return clamp01(logistic(eta));
 }
-
-static inline double reproduction_probability(const Tiller& t,
-                                               const ModelParams& p,
-                                               const std::string& radial_form,
-                                               bool use_crowding,
-                                               const std::string& crowding_form,
-                                               int local_crowding,
-                                               double radius_cm) {
-    double eta =
-        reproduction_ipm_logit(t)
-        + radial_logit_effect(
-            radial_form,
-            p.beta_reproduction,
-            p.h_reproduction,
-            calculater0(t),
-            p.beta2_reproduction
-        );
-    if (use_crowding) {
-        eta += crowding_logit_effect(
-            crowding_form,
-            local_crowding,
-            p.k_crowd_reproduction,
-            p.crowd_threshold_reproduction,
-            p.crowd_half_reproduction,
-            p.crowd_hill_reproduction,
-            radius_cm
-        );
-    }
+static inline double reproduction_probability(const Tiller& t, const ModelParams& p,
+        const MechanismConfig& cfg, double competition, double necromass) {
+    const double eta = reproduction_ipm_logit(t)
+        - p.k_competition_reproduction * local_response(cfg.competition_reproduction_form,competition/cfg.competition_reference)
+        + p.beta_necromass_reproduction * local_response(cfg.necromass_reproduction_form,necromass/cfg.necromass_reference);
     return clamp01(logistic(eta));
 }
-
-static MechanismConfig read_mechanisms(const std::string& combined_ini_path) {
+static MechanismConfig read_mechanisms(const std::string& path) {
     MechanismConfig cfg;
-    cfg.use_crowding_survival = ini_get_bool(
-        combined_ini_path, "Mechanisms", "use_crowding_survival", false
-    );
-    cfg.use_crowding_reproduction = ini_get_bool(
-        combined_ini_path, "Mechanisms", "use_crowding_reproduction", false
-    );
-    cfg.crowding_radius_cm = std::stod(
-        ini_get(combined_ini_path, "Mechanisms", "crowding_radius_cm", "2.0")
-    );
-    cfg.spatial_survival_form = canonical_radial_form(
-        ini_get(combined_ini_path, "Mechanisms", "spatial_survival_form", "none")
-    );
-    cfg.spatial_reproduction_form = canonical_radial_form(
-        ini_get(combined_ini_path, "Mechanisms", "spatial_reproduction_form", "none")
-    );
-    cfg.crowding_survival_form = canonical_crowding_form(
-        ini_get(combined_ini_path, "Mechanisms", "crowding_survival_form", "linear")
-    );
-    cfg.crowding_reproduction_form = canonical_crowding_form(
-        ini_get(combined_ini_path, "Mechanisms", "crowding_reproduction_form", "linear")
-    );
-    cfg.reproduction_cost_form = ini_get(
-        combined_ini_path, "Mechanisms", "reproduction_cost_form", "none");
-    if (cfg.reproduction_cost_form != "none" &&
-        cfg.reproduction_cost_form != "immediate" &&
-        cfg.reproduction_cost_form != "cumulative" &&
-        cfg.reproduction_cost_form != "age_dependent") {
-        throw std::runtime_error("Unknown reproduction_cost_form: " + cfg.reproduction_cost_form);
-    }
-    if (!is_valid_radial_form(cfg.spatial_survival_form)) {
-        throw std::runtime_error(
-            "Unknown spatial_survival_form: " + cfg.spatial_survival_form
-        );
-    }
-    if (!is_valid_radial_form(cfg.spatial_reproduction_form)) {
-        throw std::runtime_error(
-            "Unknown spatial_reproduction_form: " + cfg.spatial_reproduction_form
-        );
-    }
-    if (!is_valid_crowding_form(cfg.crowding_survival_form)) {
-        throw std::runtime_error(
-            "Unknown crowding_survival_form: " + cfg.crowding_survival_form
-        );
-    }
-    if (!is_valid_crowding_form(cfg.crowding_reproduction_form)) {
-        throw std::runtime_error(
-            "Unknown crowding_reproduction_form: " + cfg.crowding_reproduction_form
-        );
-    }
-    if (!std::isfinite(cfg.crowding_radius_cm) || cfg.crowding_radius_cm <= 0.0) {
-        throw std::runtime_error("crowding_radius_cm must be finite and > 0");
-    }
+    if (ini_get(path,"Mechanisms","demographic_model", "") != "local_feedback_v2")
+        throw std::runtime_error("Local binary requires demographic_model = local_feedback_v2");
+    cfg.competition_survival_form=parse_local_form(ini_get(path,"Mechanisms","competition_survival_form","none"));
+    cfg.competition_reproduction_form=parse_local_form(ini_get(path,"Mechanisms","competition_reproduction_form","none"));
+    cfg.necromass_survival_form=parse_local_form(ini_get(path,"Mechanisms","necromass_survival_form","none"));
+    cfg.necromass_reproduction_form=parse_local_form(ini_get(path,"Mechanisms","necromass_reproduction_form","none"));
+    cfg.competition_reference=std::stod(ini_get(path,"Mechanisms","competition_reference_leaf_area_density",std::to_string(cfg.competition_reference)));
+    cfg.necromass_reference=std::stod(ini_get(path,"Mechanisms","necromass_reference_g_cm2","1.0"));
+    for (double v : {cfg.competition_reference,cfg.necromass_reference})
+        if (!std::isfinite(v) || v <= 0.0) throw std::runtime_error("Reference densities must be finite and positive");
+    cfg.reproduction_cost_form=ini_get(path,"Mechanisms","reproduction_cost_form","none");
+    if (cfg.reproduction_cost_form != "none" && cfg.reproduction_cost_form != "immediate" &&
+        cfg.reproduction_cost_form != "cumulative" && cfg.reproduction_cost_form != "age_dependent")
+        throw std::runtime_error("Unknown reproduction_cost_form: "+cfg.reproduction_cost_form);
     return cfg;
 }
 
@@ -1558,8 +1509,11 @@ void simulate(const int max_sim_time,
     };
     std::mt19937 gen(seed_words);
     std::uniform_real_distribution<double> dis(0.0, 1.0);
-    std::uniform_int_distribution<int> root_num_dis(1, 4);
-    std::uniform_real_distribution<double> root_diam_dis(0.2, 1.5);
+    // Independent root-allocation RNG: enabling grid diagnostics cannot change
+    // the demographic random stream. Same seed in fitting and final simulations.
+    const auto root_seed=splitmix64(seed64 ^ 0x726f6f746d617373ULL);
+    std::seed_seq root_words{static_cast<std::uint32_t>(root_seed),static_cast<std::uint32_t>(root_seed>>32)};
+    std::mt19937 root_gen(root_words);
     std::normal_distribution<double> leafNoise(
         0.0,
         147.74558691423508
@@ -1569,6 +1523,7 @@ void simulate(const int max_sim_time,
         summary_dir + "/summary_" + std::to_string(sim_id) + ".csv",
         std::ios::trunc
     );
+    summary << std::setprecision(12);
     summary
         << "sim_id,final_t,final_diameter,alive_y,rmax_y,"
         << "overflow_t,extinct_t,missing_year,alive_final,LeafArea,"
@@ -1576,19 +1531,26 @@ void simulate(const int max_sim_time,
         << "cumulative_tillers_created,mean_reproduction_probability,"
         << "mean_birth_radial_percentile,mean_death_radial_percentile,"
         << "n_birth_events,n_death_events,n_mechanical,n_retired,"
-        << "total_dead_leaf_mass,total_root_necro_mass,total_root_necro_mass_cum\n";
+        << "total_dead_leaf_mass,total_root_necro_mass,total_root_necro_mass_cum,"
+        << "total_live_leaf_mass_g,total_live_root_mass_g,mean_live_root_mass_per_tiller_g,"
+        << "final_diameter_all,alive_final_connected,n_mechanical_connected,n_connected_components,largest_component_fraction\n";
     // Final simulations always retain yearly summaries. Optimization can
     // opt in, but normally only writes the terminal summary used by the loss.
     std::ofstream yearly;
     if (write_yearly) {
         yearly.open(outdir + "/yearly_summaries/yearly_summary_"
                     + std::to_string(sim_id) + ".csv", std::ios::trunc);
+        yearly << std::setprecision(12);
         yearly
             << "sim_id,time_step,n_total,n_alive,n_dead,"
             << "births,mean_reproduction_probability,"
             << "cumulative_births,cumulative_deaths,"
             << "cumulative_tillers_created,diameter,radius,"
-            << "leaf_area_mean,overflow,n_mechanical,n_retired\n";
+            << "leaf_area_mean,overflow,n_mechanical,n_retired,"
+            << "mean_local_leaf_area_density,mean_local_root_necromass_density,"
+            << "annual_root_input_g,total_root_necro_mass,total_root_necro_mass_cum,"
+            << "total_live_leaf_mass_g,total_live_root_mass_g,mean_live_root_mass_per_tiller_g,"
+            << "diameter_all,n_alive_connected,n_mechanical_connected,n_connected_components,largest_component_fraction\n";
     }
     std::ofstream outputFile;
     std::ofstream simlog;
@@ -1609,10 +1571,8 @@ void simulate(const int max_sim_time,
         outputFile
             << "TimeStep,TillerID,ParentTillerID,Age,"
             << "ReferenceFootprintRadius,EffectiveFootprintRadius,"
-            << "LeafArea,DeadLeafArea,DeadLeafMass,"
-            << "RootNecroVol,RootNecroVolCum,"
-            << "RootNecroMass,RootNecroMassCum,"
-            << "X,Y,Z,NumRoots,RootDiamMM,Status\n";
+            << "LeafArea,DeadLeafArea,DeadLeafMass,LiveLeafMass_g,LiveRootMass_g,"
+            << "X,Y,Z,Status,InMainComponent\n";
         simlog.open(
             outdir
                 + "/sim_logs/sim_"
@@ -1640,13 +1600,9 @@ void simulate(const int max_sim_time,
         0.0,
         0.0,
         0.0,
-        3,
         true,
         50.0f,
         0.0f,
-        0.0f,
-        0.0f,
-        1.0f,
         next_tiller_id++,
         -1
     );
@@ -1688,6 +1644,7 @@ void simulate(const int max_sim_time,
     SimSummary ss;
     ss.sim_id = sim_id;
     int final_t = -1;
+    // Native IPM leaf area, including offsets and noise, is mm^2.
     const double LEAFAREA_MIN = 0.0;
     const double LEAFAREA_MAX = 2500.0;
     // The initial four daughters are part of the initial condition and are
@@ -1705,7 +1662,16 @@ void simulate(const int max_sim_time,
     // Birth risk set: survivors eligible to reproduce, after growth.
     std::vector<RadialEvent> birth_risk, death_risk;
     std::vector<Tiller> step_data, newTillers;
-    // Retired records keep mass and IDs but never enter geometry or demographics.
+    // Root cohorts are sampled at the settled end-of-year location; the initial
+    // five tillers represent an existing cohort. At next year's start, its
+    // complete turnover is deposited before survival/reproduction feedback.
+    for(auto& t:previous_step) t.sampleLiveRootMass(root_gen);
+    RootNecromassGrid necro_grid;
+    const bool need_necro = cfg.necromass_survival_form != LocalForm::none || cfg.necromass_reproduction_form != LocalForm::none;
+    const bool maintain_grid = need_necro || mode == OutputMode::FULL;
+    const double root_decay=std::exp(-Tiller::ROOT_NECRO_DECAY_RATE);
+    double root_mass=0.0, root_mass_cum=0.0;
+    // Retired records retain IDs/leaf litter, not root mass or demographic influence.
     std::vector<Tiller> retired;
     // ---------------------------------------------------------------------
     // Annual simulation
@@ -1714,18 +1680,36 @@ void simulate(const int max_sim_time,
          time_step <= max_sim_time;
          ++time_step) {
         final_t = time_step;
-        // Previously retired necromass continues to decay once per year.
-        for (auto& t : retired) t.decay();
-        const bool need_existing_tiller_crowding =
-            cfg.use_crowding_survival
-            || cfg.use_crowding_reproduction;
-        std::vector<int> crowd_prev;
-        if (need_existing_tiller_crowding) {
-            crowd_prev = compute_local_crowding_alive(
-                previous_step,
-                cfg.crowding_radius_cm
-            );
+        // Both feedbacks use the same pre-update annual snapshot. Current-year
+        // death, growth, and reproduction cannot create order-dependent inputs.
+        const bool need_comp = cfg.competition_survival_form != LocalForm::none || cfg.competition_reproduction_form != LocalForm::none;
+        double annual_root_input=0.0;
+        for(const auto& t:previous_step) if(t.getStatus()) {
+            const double m=t.getLiveRootMass(); annual_root_input+=m;
+            if(maintain_grid) necro_grid.deposit(t.getX(),t.getY(),t.getRadius(),m);
         }
+        root_mass=root_mass*root_decay+annual_root_input;
+        root_mass_cum+=annual_root_input;
+        if(maintain_grid) necro_grid.advance(root_decay);
+        const auto competition_prev = need_comp ? compute_local_competition(previous_step,params.competition_radius_cm) : std::vector<double>{};
+        std::vector<double> necromass_prev(need_necro?previous_step.size():0,0.0);
+        if(need_necro) for(std::size_t i=0;i<previous_step.size();++i) if(previous_step[i].getStatus())
+            necromass_prev[i]=necro_grid.density(previous_step[i].getX(),previous_step[i].getY(),params.necromass_radius_cm);
+        // Diagnostic means over the start-of-year living risk set; NaN for
+        // inactive predictors. Do not change the random draws or demographics.
+        double mean_local_comp=std::nan(""), mean_local_necro=std::nan("");
+        if (write_yearly && (need_comp || need_necro)) {
+            double cs=0.0, ms=0.0; int n=0;
+            for (std::size_t i=0;i<previous_step.size();++i) if(previous_step[i].getStatus()) {
+                ++n;
+                if(need_comp) cs+=competition_prev[i];
+                if(need_necro) ms+=necromass_prev[i];
+            }
+            if(n && need_comp) mean_local_comp=cs/n;
+            if(n && need_necro) mean_local_necro=ms/n;
+        }
+        // Same annual decay as before, but after the immutable snapshot.
+        for (auto& t : retired) t.decay();
         step_data.clear();
         newTillers.clear();
         step_data.reserve(previous_step.size() + 256);
@@ -1740,28 +1724,14 @@ void simulate(const int max_sim_time,
              idx < static_cast<int>(previous_step.size());
              ++idx) {
             Tiller& tiller = previous_step[idx];
-            int local_crowding = 0;
-            if (need_existing_tiller_crowding) {
-                local_crowding =
-                    crowd_prev[static_cast<std::size_t>(idx)];
-            }
+            const double local_comp = need_comp ? competition_prev[idx] : 0.0;
+            const double local_necro = need_necro ? necromass_prev[idx] : 0.0;
             if (tiller.getStatus() == 1) {
                 const double prev_area = std::max(
                     0.0,
                     static_cast<double>(tiller.getLeafArea())
                 );
-                const int prev_roots = tiller.getNumRoots();
-                const float prev_root_diam_mm =
-                    tiller.getRootDiamMM();
-                const double p_survive = survival_probability(
-                    tiller,
-                    params,
-                    cfg.spatial_survival_form,
-                    cfg.use_crowding_survival,
-                    cfg.crowding_survival_form,
-                    local_crowding,
-                    cfg.crowding_radius_cm
-                );
+                const double p_survive = survival_probability(tiller, params, cfg, local_comp, local_necro);
                 const double p_survive_with_cost = p_survive * reproductive_cost_multiplier(
                     tiller, cfg.reproduction_cost_form, params.reproduction_cost);
                 // Consume last year's effort before growth/reproduction. Lifetime count persists.
@@ -1771,10 +1741,6 @@ void simulate(const int max_sim_time,
                 if (survived) {
                     tiller.accumulateDeadLeafArea(
                         static_cast<float>(prev_area)
-                    );
-                    tiller.accumulateRootNecroFromPrevRoots(
-                        prev_roots,
-                        prev_root_diam_mm
                     );
                     // Update growth first, then evaluate reproduction from
                     // the current year's updated tiller size.
@@ -1802,21 +1768,9 @@ void simulate(const int max_sim_time,
                             )
                         )
                     );
-                    tiller.setRoots(
-                        root_num_dis(gen),
-                        static_cast<float>(root_diam_dis(gen))
-                    );
                     double p_repro = 0.0;
                     if (!DISABLE_REPRO) {
-                        p_repro = reproduction_probability(
-                            tiller,
-                            params,
-                            cfg.spatial_reproduction_form,
-                            cfg.use_crowding_reproduction,
-                            cfg.crowding_reproduction_form,
-                            local_crowding,
-                            cfg.crowding_radius_cm
-                        );
+                        p_repro = reproduction_probability(tiller, params, cfg, local_comp, local_necro);
                         repro_probability_sum += p_repro;
                         repro_probability_n++;
                     }
@@ -1842,21 +1796,15 @@ void simulate(const int max_sim_time,
                     tiller.accumulateDeadLeafArea(
                         static_cast<float>(prev_area)
                     );
-                    tiller.accumulateRootNecroFromPrevRoots(
-                        prev_roots,
-                        prev_root_diam_mm
-                    );
                     tiller.setStatus(0);
+                    tiller.setLeafArea(0.0f);
+                    tiller.clearLiveRootMass();
                     deaths_this_step++;
                     cumulative_deaths++;
                 }
                 step_data.push_back(tiller);
             } else {
                 tiller.decay();
-                tiller.setRoots(
-                    0,
-                    tiller.getRootDiamMM()
-                );
                 if (tiller.eligibleForMechanicalRemoval()) {
                     tiller.retireFootprint();
                     retired.push_back(tiller);
@@ -1898,11 +1846,18 @@ void simulate(const int max_sim_time,
             n_alive > alive_overflow_threshold;
         OverlapStats ostats;
         resolveOverlaps(step_data, ostats);
+        double live_leaf_mass=0.0, live_root_mass=0.0;
+        for(auto& t:step_data) if(t.getStatus()) {
+            t.sampleLiveRootMass(root_gen);
+            live_leaf_mass+=t.getLiveLeafMass(); live_root_mass+=t.getLiveRootMass();
+        }
         // Skip the expensive edge sorting and yearly I/O in summary-only
         // optimization mode. Neither is used by the terminal objective.
         double yearly_diam = 0.0;
+        ConnectedGeometry geometry;
         if (write_yearly) {
-            yearly_diam = calculate_robust_tussock_diameter(step_data);
+            geometry = measure_connected_geometry(step_data);
+            yearly_diam = geometry.diameter;
             const double yearly_radius =
                 0.5 * yearly_diam;
             double yearly_leaf_sum = 0.0;
@@ -1946,8 +1901,16 @@ void simulate(const int max_sim_time,
             yearly
                 << ','
                 << overflow_now
-                << ',' << step_data.size() << ',' << retired.size()
-                << '\n';
+                << ',' << step_data.size() << ',' << retired.size() << ',';
+            if (std::isfinite(mean_local_comp)) yearly << mean_local_comp;
+            yearly << ',';
+            if (std::isfinite(mean_local_necro)) yearly << mean_local_necro;
+            yearly << ',' << annual_root_input << ',' << root_mass << ',' << root_mass_cum
+                   << ',' << live_leaf_mass << ',' << live_root_mass << ',';
+            if(n_alive>0) yearly << live_root_mass/n_alive;
+            yearly << ',' << geometry.diameter_all << ',' << geometry.n_alive_connected
+                   << ',' << geometry.n_connected << ',' << geometry.n_components
+                   << ',' << geometry.largest_component_fraction << '\n';
         }
         if (time_step == constraint_year) {
             ss.missing_year = 0;
@@ -2013,7 +1976,7 @@ void simulate(const int max_sim_time,
                 << '\t' << 10.0 * ostats.mean_net_displacement_cm
                 << '\t' << ostats.stopped_by_mean_displacement
                 << '\n';
-            auto write_tiller = [&](const Tiller& data) {
+            auto write_tiller = [&](const Tiller& data, bool in_main) {
                 outputFile
                     << time_step << ','
                     << data.getTillerId() << ','
@@ -2026,20 +1989,16 @@ void simulate(const int max_sim_time,
                     << data.getLeafArea() << ','
                     << data.getDeadLeafArea() << ','
                     << data.getDeadLeafMass() << ','
-                    << data.getRootNecroVol() << ','
-                    << data.getRootNecroVolCum() << ','
-                    << data.getRootNecroMass() << ','
-                    << data.getRootNecroMassCum() << ','
+                    << data.getLiveLeafMass() << ','
+                    << data.getLiveRootMass() << ','
                     << data.getX() << ','
                     << data.getY() << ','
                     << data.getZ() << ','
-                    << data.getNumRoots() << ','
-                    << data.getRootDiamMM() << ','
-                    << data.getStatus()
+                    << data.getStatus() << ',' << in_main
                     << '\n';
             };
-            for (const auto& data : step_data) write_tiller(data);
-            for (const auto& data : retired) write_tiller(data);
+            for (std::size_t i=0; i<step_data.size(); ++i) write_tiller(step_data[i], geometry.main_component[i]);
+            for (const auto& data : retired) write_tiller(data, false);
         }
         previous_step.swap(step_data);
         if (stop_due_to_overflow) {
@@ -2055,8 +2014,8 @@ void simulate(const int max_sim_time,
         alive_final += (tt.getStatus() == 1);
     }
     ss.alive_final = alive_final;
-    ss.final_diameter =
-        calculate_robust_tussock_diameter(previous_step);
+    const auto final_geometry = measure_connected_geometry(previous_step);
+    ss.final_diameter = final_geometry.diameter;
     ss.cumulative_births = cumulative_births;
     ss.cumulative_deaths =
         cumulative_deaths;
@@ -2097,17 +2056,25 @@ void simulate(const int max_sim_time,
     if (birth_radial.n_events > 0) summary << birth_radial.mean();
     summary << ',';
     if (death_radial.n_events > 0) summary << death_radial.mean();
-    double dead_leaf_mass = 0.0, root_mass = 0.0, root_mass_cum = 0.0;
+    double dead_leaf_mass = 0.0, final_live_leaf_mass=0.0, final_live_root_mass=0.0;
     auto accumulate_mass = [&](const Tiller& t) {
         dead_leaf_mass += t.getDeadLeafMass();
-        root_mass += t.getRootNecroMass();
-        root_mass_cum += t.getRootNecroMassCum();
+        final_live_leaf_mass+=t.getLiveLeafMass();
+        final_live_root_mass+=t.getLiveRootMass();
     };
     for (const auto& t : previous_step) accumulate_mass(t);
     for (const auto& t : retired) accumulate_mass(t);
+    if(maintain_grid && std::abs(necro_grid.totalMass()-root_mass)>1e-8*std::max(1.0,root_mass))
+        throw std::runtime_error("Root necromass grid mass conservation failed");
+    if(mode==OutputMode::FULL) necro_grid.save(outdir+"/necromass_grid_sim_"+std::to_string(sim_id)+".bin",final_t);
     summary << ',' << birth_radial.n_events << ',' << death_radial.n_events
             << ',' << previous_step.size() << ',' << retired.size()
-            << ',' << dead_leaf_mass << ',' << root_mass << ',' << root_mass_cum << '\n';
+            << ',' << dead_leaf_mass << ',' << root_mass << ',' << root_mass_cum
+            << ',' << final_live_leaf_mass << ',' << final_live_root_mass << ',';
+    if(alive_final>0) summary << final_live_root_mass/alive_final;
+    summary << ',' << final_geometry.diameter_all << ',' << final_geometry.n_alive_connected
+            << ',' << final_geometry.n_connected << ',' << final_geometry.n_components
+            << ',' << final_geometry.largest_component_fraction << '\n';
 }
 
 static std::string get_arg_value(int argc, char** argv, const std::string& name) {
@@ -2132,6 +2099,8 @@ int main(int argc, char** argv) {
         std::cerr << "Config file does not exist: " << runtime.config_path << "\n";
         return 1;
     }
+    try { read_mechanisms(runtime.config_path.string()); ModelParams check; readFromFile(runtime.param_file_path.string(), check); }
+    catch (const std::exception& e) { std::cerr << e.what() << "\n"; return 1; }
     int max_sim_time, num_sims;
     std::string outdir;
     unsigned long int num_threads;

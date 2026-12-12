@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compare fitted Eriophorum mechanisms; never change the optimizer or simulator."""
-# EMPIRICAL DAT
+# EMPIRICAL DATA
 # Curasi, S. R., Fetcher, N., Wright, K. S., Weldon, D. P., & Rocha, A. V.
 # (2023). Insights into the tussock growth form with model-data fusion.
 # New Phytologist 239: 562-575. https://doi.org/10.1111/nph.18751
@@ -22,6 +22,8 @@ import argparse
 import configparser
 import logging
 import re
+import struct
+import zlib
 from pathlib import Path
 from concurrent.futures import ProcessPoolExecutor
 from functools import partial
@@ -32,6 +34,9 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from matplotlib.collections import PatchCollection
 from matplotlib.patches import Circle
+from matplotlib.colors import PowerNorm
+from matplotlib.cm import ScalarMappable
+from matplotlib.lines import Line2D
 from scipy.stats import wasserstein_distance
 from scipy.spatial import cKDTree
 
@@ -39,14 +44,23 @@ LOG = logging.getLogger('tussock_analysis')
 KEY = ['question', 'ecotype', 'batch', 'set_id', 'set_key']
 FATES = ['alive', 'extinct', 'overflow', 'incomplete']
 COLORS = ['#2e7d55', '#bd5448', '#d99737', '#9ca3af']
-TRAJ = {'diameter':'Diameter (cm)', 'n_alive':'Living tillers',
+TRAJ = {'diameter':'Connected diameter (cm)', 'diameter_all':'Total diameter (cm)',
+        'n_alive_all':'Living tillers (all)', 'n_mechanical_all':'Mechanical tillers (all)',
+        'n_connected_components':'Connected components', 'largest_component_fraction':'Largest component fraction',
+        'n_alive':'Living tillers (main component)',
         'dead_mechanical':'Mechanical dead tillers', 'n_retired':'Retired records',
         'living_density':'Living tillers / cm²', 'dead_density':'Mechanical dead / cm²',
         'living_fraction':'Living fraction of footprints', 'births':'Annual births',
         'deaths':'Annual deaths', 'per_capita_births':'Births / previous living tiller',
         'per_capita_deaths':'Deaths / previous living tiller',
         'mean_reproduction_probability':'Mean reproduction probability',
-        'diameter_growth_10yr':'10-year radial growth (cm/year)'}
+        'diameter_growth_10yr':'10-year radial growth (cm/year)',
+        'mean_local_leaf_area_density':'Mean local living leaf area (cm2/cm2)',
+        'mean_local_root_necromass_density':'Mean local root necromass (g/cm2)',
+        'annual_root_input_g':'Annual root input (g)', 'total_root_necro_mass':'Remaining root necromass (g)',
+        'total_root_necro_mass_cum':'Cumulative root inputs (g)',
+        'total_live_leaf_mass_g':'Living leaf mass (g)', 'total_live_root_mass_g':'Living root mass (g)',
+        'mean_live_root_mass_per_tiller_g':'Living root mass / tiller (g)'}
 PACK = {'core_coverage':'Core covered fraction', 'core_void':'Core void fraction',
         'core_multiple':'Core multiply covered fraction', 'contact_overlap_mean':'Mean relative contact overlap',
         'excess_mm2_per_tiller':'Squared excess overlap (mm²/footprint)',
@@ -127,9 +141,11 @@ def load_set(job,a):
         for k,v in meta.items(): history[k]=v
     else: history=pd.DataFrame()
     if usable:
+        required={'final_diameter_all','alive_final_connected','n_mechanical_connected','n_connected_components','largest_component_fraction'}
+        if not required.issubset(f.columns): raise ValueError(f'Legacy diameter results in {s}; use a separate sweep.')
         n=col(f,'alive_final'); t=col(f,'final_t'); over=col(f,'overflow_t').ge(0); ext=(col(f,'extinct_t').ge(0)|n.eq(0)) & ~over
         f['fate']=np.select([over,ext,n.gt(0)&t.ge(horizon)],['overflow','extinct','alive'],default='incomplete')
-        f['diameter']=col(f,'final_diameter'); f['n_alive']=n; f['n_mechanical']=col(f,'n_mechanical'); f['n_retired']=col(f,'n_retired')
+        f['diameter']=col(f,'final_diameter'); f['diameter_all']=col(f,'final_diameter_all'); f['n_alive_connected']=col(f,'alive_final_connected'); f['n_alive']=n; f['n_mechanical']=col(f,'n_mechanical'); f['n_retired']=col(f,'n_retired')
         f=derive(f)
         for path in sorted((s/'final_sims/yearly_summaries').glob('yearly_summary_*.csv')):
             sid=int(path.stem.split('_')[-1]); y=read(path)
@@ -140,7 +156,7 @@ def load_set(job,a):
             cd=col(y,'cumulative_deaths'); y['deaths']=col(y,'deaths_this_step').fillna(cd.diff())
             # First annual row is a real demographic step, not a pre-event baseline.
             if len(y) and y['time_step'].iloc[0]==0 and pd.isna(y['deaths'].iloc[0]): y.loc[y.index[0],'deaths']=cd.iloc[0]
-            prev=col(y,'n_alive').shift(); dt=y.time_step.diff()
+            prev=col(y,'n_alive_all').shift(); dt=y.time_step.diff()
             y['per_capita_births']=div(y.births,prev).where(dt.eq(1)); y['per_capita_deaths']=div(y.deaths,prev).where(dt.eq(1))
             lookup=y.set_index('time_step').diameter
             y['diameter_growth_10yr']=(y.diameter-y.time_step.sub(10).map(lookup))/20
@@ -161,6 +177,9 @@ def derive(f):
     f=f.copy(); d=col(f,'diameter'); n=col(f,'n_alive'); m=col(f,'n_mechanical'); retired=col(f,'n_retired')
     # Never interpret n_dead as current mechanics unless independently known.
     m=m.fillna((col(f,'n_total')-retired).where(retired.notna()))
+    f['n_alive_all']=n; f['n_mechanical_all']=m
+    if 'n_alive_connected' in f and 'n_mechanical_connected' in f:
+        n=col(f,'n_alive_connected'); m=col(f,'n_mechanical_connected')
     f['diameter']=d; f['n_alive']=n; f['n_mechanical']=m; f['n_retired']=retired
     f['dead_mechanical']=(m-n).where(m>=n); f['area_cm2']=np.pi*(d/2)**2
     f['living_density']=div(n,f.area_cm2); f['dead_density']=div(f.dead_mechanical,f.area_cm2)
@@ -187,7 +206,7 @@ def set_metrics(f,y,h,inventory,obs_by,a):
         scale=np.std(obs,ddof=1) if len(obs)>1 else np.nan
         r['diameter_w1_cm']=w; r['diameter_w1_normalized']=w/scale if scale>0 else np.nan
         r['n_training_diameters']=len(obs)
-        for m in ['diameter','n_alive','dead_mechanical','living_density','dead_density','living_fraction','mean_birth_radial_percentile','mean_death_radial_percentile','total_dead_leaf_mass','total_root_necro_mass']:
+        for m in ['diameter','diameter_all','n_alive_all','n_mechanical_all','n_connected_components','largest_component_fraction','n_alive','dead_mechanical','living_density','dead_density','living_fraction','mean_birth_radial_percentile','mean_death_radial_percentile','total_dead_leaf_mass','total_root_necro_mass','total_live_leaf_mass_g','total_live_root_mass_g','mean_live_root_mass_per_tiller_g']:
             r[m+'_median']=median(col(surv,m))
         hg=h[h.set_key==sk] if not h.empty else pd.DataFrame()
         r['best_training_loss']=num(hg.loss).min() if 'loss' in hg else np.nan
@@ -225,6 +244,10 @@ def load_set_with_metrics(job,a):
     return f,y,h,inventory,obs,metrics
 
 def packing_snapshot(g,diam,core_fraction,grid_size):
+    # Measure packing within the same component used for diameter; retain
+    # all positive footprints in the plot so satellites remain visible.
+    all_g=g
+    if 'InMainComponent' in g: g=g[col(g,'InMainComponent').eq(1)]
     x=col(g,'X').to_numpy(); y=col(g,'Y').to_numpy(); r=col(g,'EffectiveFootprintRadius').fillna(col(g,'Radius')).to_numpy(); live=col(g,'Status').to_numpy()==1
     valid=np.isfinite(x)&np.isfinite(y)&np.isfinite(r)&(r>0); x,y,r,live=x[valid],y[valid],r[valid],live[valid]
     if not len(r) or not np.isfinite(diam) or diam<=0:return {},None
@@ -246,7 +269,10 @@ def packing_snapshot(g,diam,core_fraction,grid_size):
     radial=np.linalg.norm(xy,axis=1)/R
     result['living_radial_mean']=float(np.mean(radial[live])) if live.any() else np.nan
     result['dead_radial_mean']=float(np.mean(radial[~live])) if (~live).any() else np.nan
-    result['diameter']=diam; return result,(xy,r,live,cr)
+    result['diameter']=diam
+    ax=col(all_g,'X').to_numpy(); ay=col(all_g,'Y').to_numpy(); ar=col(all_g,'EffectiveFootprintRadius').fillna(col(all_g,'Radius')).to_numpy()
+    ok=np.isfinite(ax)&np.isfinite(ay)&np.isfinite(ar)&(ar>0)
+    return result,(np.column_stack([ax[ok],ay[ok]])-center,ar[ok],col(all_g,'Status').to_numpy()[ok]==1,cr,center)
 
 def pack_set(job,a):
     g,y=job; rng=np.random.default_rng(a.packing_seed); candidates=g[g.fate=='alive'].sort_values('sim_id'); rows=[]; snapshots=[]
@@ -261,7 +287,7 @@ def pack_set(job,a):
         yy=y[y.sim_id==s.sim_id] if not y.empty else pd.DataFrame(); diam=dict(zip(yy.time_step,yy.diameter)) if not yy.empty else {}; diam[int(s.final_t)]=s.diameter
         wanted=set(a.packing_years)|{int(s.final_t)}; frames=[]
         try:
-            for chunk in pd.read_csv(path,usecols=lambda k:k in {'TimeStep','X','Y','EffectiveFootprintRadius','Radius','Status'},chunksize=100000):
+            for chunk in pd.read_csv(path,usecols=lambda k:k in {'TimeStep','X','Y','EffectiveFootprintRadius','Radius','Status','InMainComponent'},chunksize=100000):
                 chunk=chunk[chunk.TimeStep.isin(wanted)];
                 if not chunk.empty:frames.append(chunk)
         except (ValueError,OSError,AttributeError) as e:LOG.warning('Geometry unavailable %s: %s',path,e);continue
@@ -271,8 +297,64 @@ def pack_set(job,a):
             if not metrics:continue
             row={k:s[k] for k in KEY}; row.update(sim_id=int(s.sim_id),fate=s.fate,time_step=t,terminal=int(t)==int(s.final_t),**metrics); rows.append(row)
             # Store only terminal snapshots for representative visual QA.
-            if row['terminal']:snapshots.append((row,geo))
+            if row['terminal']:
+                grid=path.parent/f'necromass_grid_sim_{int(s.sim_id)}.bin'
+                if not grid.is_file(): raise FileNotFoundError(grid)
+                snapshots.append((row,geo+(grid,)))
     return rows,snapshots
+
+# Fixed absolute scale across all architectures and batches. Values >= 5 g/cm2
+# saturate to black; square-root normalization reveals low density structure.
+# This is a display choice, not a biological parameter.
+NECROMASS_PLOT_MAX_G_CM2=5.0
+
+def read_necromass_grid(path,expected_year=None,expected_mass=None):
+    path=Path(path); raw=path.read_bytes()
+    if path.suffix=='.zlib': raw=zlib.decompress(raw)
+    if len(raw)<24 or raw[:8]!=b'NECRO001': raise ValueError(f'Invalid necromass grid: {path}')
+    cell,year,nrows=struct.unpack_from('<diI',raw,8)
+    if not np.isclose(cell,.05) or (expected_year is not None and year!=expected_year):
+        raise ValueError(f'Unexpected cell size or year: {path}')
+    rows=[]; offset=24; total=0.; prev_y=None
+    for _ in range(nrows):
+        iy,ix,n=struct.unpack_from('<iiI',raw,offset);offset+=12
+        if not n or offset+4*n>len(raw) or (prev_y is not None and iy<=prev_y): raise ValueError(f'Invalid grid row: {path}')
+        v=np.frombuffer(raw,dtype='<f4',count=n,offset=offset);offset+=4*n
+        if not np.isfinite(v).all() or (v<0).any(): raise ValueError(f'Invalid grid density: {path}')
+        total+=v.sum(dtype=np.float64)*cell**2; rows.append((iy,ix,v));prev_y=iy
+    if offset!=len(raw): raise ValueError(f'Trailing grid bytes: {path}')
+    if expected_mass is not None and not np.isclose(total,expected_mass,rtol=2e-6,atol=1e-8):
+        raise ValueError(f'Grid mass mismatch: {path}: {total} versus {expected_mass}')
+    return cell,rows,total
+
+
+def draw_representative_packing(ax,geo,year):
+    xy,rad,live,cr,center,grid=geo
+    cell,rows,_=read_necromass_grid(grid,expected_year=year)
+    norm=PowerNorm(gamma=.5,vmin=0,vmax=NECROMASS_PLOT_MAX_G_CM2,clip=True); cmap=plt.get_cmap('Greys')
+    # Use actual world-grid cell boundaries translated by the same center as
+    # the footprint plot. No smoothing or reconstruction from tiller records.
+    if rows:
+        ymin=rows[0][0]; ymax=rows[-1][0]+1
+        xmin=min(ix for _,ix,v in rows); xmax=max(ix+len(v) for _,ix,v in rows)
+        ext=lambda a,b,c,d:(a*cell-center[0],b*cell-center[0],c*cell-center[1],d*cell-center[1])
+        if (xmax-xmin)*(ymax-ymin)<=4_000_000:
+            image=np.zeros((ymax-ymin,xmax-xmin),dtype=np.float32)
+            for iy,ix,v in rows:image[iy-ymin,ix-xmin:ix-xmin+len(v)]=v
+            ax.imshow(image,origin='lower',extent=ext(xmin,xmax,ymin,ymax),interpolation='nearest',cmap=cmap,norm=norm,zorder=0)
+        else:
+            for iy,ix,v in rows:
+                ax.imshow(v[None,:],origin='lower',extent=ext(ix,ix+len(v),iy,iy+1),interpolation='nearest',cmap=cmap,norm=norm,zorder=0)
+    # Dead footprint outlines leave historical substrate visible; live bases
+    # are green, translucent enough to distinguish dense underlying material.
+    for mask,face,edge,alpha in [(~live,'none','#a87749',.95),(live,'#318356','#17472e',.85)]:
+        patches=[Circle(pos,rr) for pos,rr in zip(xy[mask],rad[mask])]
+        if patches: ax.add_collection(PatchCollection(patches,facecolor=face,edgecolor=edge,linewidth=.5,alpha=alpha,zorder=2))
+    ax.add_patch(Circle((0,0),cr,fill=False,ls='--',lw=1.1,color='#c95c17',zorder=3))
+    ax.autoscale_view();ax.set_aspect('equal');ax.set(xlabel='X (cm), centered',ylabel='Y (cm), centered')
+    ax.figure.colorbar(ScalarMappable(norm=norm,cmap=cmap),ax=ax,shrink=.8,pad=.03,extend='max',label='Root necromass (g/cm²)')
+    ax.legend(handles=[Line2D([],[],marker='o',color='none',markerfacecolor='#318356',markeredgecolor='#17472e',label='Living base'),Line2D([],[],marker='o',color='none',markerfacecolor='none',markeredgecolor='#a87749',label='Dead base'),Line2D([],[],ls='--',color='#c95c17',label='Core')],loc='upper left',fontsize=7,framealpha=.9)
+
 
 def reference(path,kind):
     if path is None or not path.exists(): return pd.DataFrame()
@@ -316,7 +398,7 @@ def save(fig,path,a):
 def clean_ax(ax):
     ax.spines[['top','right']].set_visible(False);ax.grid(alpha=.16)
 
-def short(q):return q.replace('centered_gaussian','Gauss').replace('full_quadratic','Quad').replace('radial_hinge','Hinge').replace('exponential','Exp').replace('logarithmic','Log').replace('linear','Lin').replace('none','None')
+def short(q):return q.replace('centered_gaussian','Gauss').replace('full_quadratic','Quad').replace('radial_hinge','Hinge').replace('exponential','Exp').replace('logarithmic','Log').replace('quadratic','Quad').replace('linear','Lin').replace('none','None')
 
 def safe_name(q):return re.sub(r'[^A-Za-z0-9_.-]+','_',q)
 
@@ -425,8 +507,9 @@ def make_plots(a,summary,sets,f,yq,pack,ref,snapshots,history,obs_by):
             if m.startswith('radial'):ax.axvline(0,color='grey',lw=.8)
         axes[0,0].set_yticks(pos,labels=[short(q) for q in order]);axes[0,0].invert_yaxis();fig.suptitle(title+' | fit and age-specific growth');save(fig,out/'02_fit_and_growth.png',a)
     if not yq.empty:
-        specs=[('diameter','Diameter (cm)'),('n_alive','Living tillers'),('dead_mechanical','Mechanical dead tillers'),('living_density','Living density (cm⁻²)'),('living_fraction','Living fraction'),('diameter_growth_10yr','10-year radial growth (cm/year)')]
-        fig,axs=plt.subplots(2,3,figsize=(12,7));handles={}
+        specs=[('diameter','Connected diameter (cm)'),('n_alive','Living tillers'),('dead_mechanical','Mechanical dead tillers'),('living_density','Living density (cm⁻²)'),('living_fraction','Living fraction'),('diameter_growth_10yr','10-year radial growth (cm/year)')]
+        specs += [('diameter_all','Total diameter (cm)'),('n_connected_components','Connected components'),('largest_component_fraction','Largest component fraction')]
+        fig,axs=plt.subplots(3,3,figsize=(12,10));handles={}
         for ax,(m,label) in zip(axs.flat,specs):
             for i,q in enumerate(chosen):
                 g=yq[yq.question==q].sort_values('time_step');c=m+'_median'
@@ -451,7 +534,7 @@ def make_plots(a,summary,sets,f,yq,pack,ref,snapshots,history,obs_by):
     for q in chosen:
         gg=yq[yq.question==q] if not yq.empty else pd.DataFrame(); qdir=out/'mechanisms'/safe_name(q)
         if not gg.empty:
-            metrics=[(m,TRAJ[m]) for m in ['diameter','n_alive','dead_mechanical','living_density','dead_density','living_fraction','births','deaths','diameter_growth_10yr'] if m+'_median' in gg and col(gg,m+'_median').notna().any()]
+            metrics=[(m,TRAJ[m]) for m in ['diameter','diameter_all','n_alive_all','n_mechanical_all','n_connected_components','largest_component_fraction','n_alive','dead_mechanical','living_density','dead_density','living_fraction','births','deaths','diameter_growth_10yr','annual_root_input_g','total_root_necro_mass','total_live_leaf_mass_g','total_live_root_mass_g','mean_live_root_mass_per_tiller_g'] if m+'_median' in gg and col(gg,m+'_median').notna().any()]
             if metrics:
                 fig,axs=plt.subplots(int(np.ceil(len(metrics)/3)),3,figsize=(12,3.1*np.ceil(len(metrics)/3)),squeeze=False)
                 panel(fig,axs,gg,metrics);fig.suptitle(short(q)+' | surviving trajectories\nMedian set; 10–90% across physical sets');save(fig,qdir/'development.png',a)
@@ -480,21 +563,15 @@ def make_plots(a,summary,sets,f,yq,pack,ref,snapshots,history,obs_by):
                 fig,axs=plt.subplots(3,3,figsize=(12,9),squeeze=False);panel(fig,axs,pg,list(PACK.items()));fig.suptitle(short(q)+' | coordinate-based packing (sampled survivors)');save(fig,qdir/'packing.png',a)
                 choices=[(r,z) for r,z in snapshots if r['question']==q and r['fate']=='alive']
                 if choices:
-                    target=median([r['core_void'] for r,z in choices]);r,z=min(choices,key=lambda rz:abs(rz[0]['core_void']-target));xy,rad,live,cr=z
-                    fig,ax=plt.subplots(figsize=(6,6))
-                    for mask,color in [(~live,'#b9a086'),(live,'#318356')]:
-                        patches=[Circle(pos,rr) for pos,rr in zip(xy[mask],rad[mask])];ax.add_collection(PatchCollection(patches,facecolor=color,edgecolor='none',alpha=.65))
-                    ax.add_patch(Circle((0,0),cr,fill=False,ls='--',lw=1.1,color='black'));ax.autoscale_view();ax.set_aspect('equal');ax.set(xlabel='X (cm), centered',ylabel='Y (cm), centered',title=f'{short(q)} | year {r["time_step"]}\n{r["set_id"]}, sim {r["sim_id"]}; core void {r["core_void"]:.1%}')
+                    target=median([r['core_void'] for r,z in choices]);r,z=min(choices,key=lambda rz:abs(rz[0]['core_void']-target));fig,ax=plt.subplots(figsize=(7,6))
+                    draw_representative_packing(ax,z,int(r['time_step']));ax.set(title=f'{short(q)} | year {r["time_step"]}\n{r["set_id"]}, sim {r["sim_id"]}; core void {r["core_void"]:.1%}')
                     save(fig,qdir/'representative_packing.png',a)
     for q in chosen:
         for fate in ['overflow','extinct']:
             options=[(r,z) for r,z in snapshots if r['question']==q and r['fate']==fate]
             if not options:continue
-            target=median([r['core_void'] for r,z in options]);r,z=min(options,key=lambda rz:abs(rz[0]['core_void']-target));xy,rad,live,cr=z
-            fig,ax=plt.subplots(figsize=(6,6))
-            for mask,color in [(~live,'#b9a086'),(live,'#318356')]:
-                ax.add_collection(PatchCollection([Circle(pos,rr) for pos,rr in zip(xy[mask],rad[mask])],facecolor=color,edgecolor='none',alpha=.65))
-            ax.add_patch(Circle((0,0),cr,fill=False,ls='--',color='black'));ax.autoscale_view();ax.set_aspect('equal');ax.set(xlabel='X (cm), centered',ylabel='Y (cm), centered',title=f'{short(q)} | {fate} at terminal year {r["time_step"]}\n{r["set_id"]}, sim {r["sim_id"]}')
+            target=median([r['core_void'] for r,z in options]);r,z=min(options,key=lambda rz:abs(rz[0]['core_void']-target));fig,ax=plt.subplots(figsize=(7,6))
+            draw_representative_packing(ax,z,int(r['time_step']));ax.set(title=f'{short(q)} | {fate} at terminal year {r["time_step"]}\n{r["set_id"]}, sim {r["sim_id"]}')
             save(fig,out/'mechanisms'/safe_name(q)/f'representative_{fate}.png',a)
     if not history.empty:
         fig,ax=plt.subplots(figsize=(8,5));

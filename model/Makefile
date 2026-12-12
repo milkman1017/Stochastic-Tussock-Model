@@ -1,21 +1,8 @@
-# ----- toolchain -----
-CXX      := /usr/bin/g++
-CXXFLAGS := -std=c++17 -O3 -march=native -DNDEBUG -Wall
-LDFLAGS  := -pthread
-
-MKFILE_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
-
-SRC := $(MKFILE_DIR)/tussock_model.cpp
-HDR := $(MKFILE_DIR)/tussock_model.h
-
-# Binary lives in model/, as expected by parameterization.py.
-OUT := $(MKFILE_DIR)/tussock_model
-
+CXX ?= g++
+CXXFLAGS ?= -O3 -std=c++17 -pthread
 .PHONY: all clean
-all: $(OUT)
-
-$(OUT): $(SRC) $(HDR)
-	$(CXX) $(CXXFLAGS) $(SRC) -o $(OUT) $(LDFLAGS)
-
+all: tussock_model
+tussock_model_local: tussock_model.cpp tussock_model.h
+	$(CXX) $(CXXFLAGS) tussock_model.cpp -o $@
 clean:
-	$(RM) -f $(OUT)
+	rm -f tussock_model
