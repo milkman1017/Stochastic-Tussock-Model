@@ -94,9 +94,13 @@ beta_necromass_reproduction = -8,8
 # Local feedbacks are exploratory hypotheses, not fitted relationships from these papers.
 # Competition reference = 11 neighbors at 2 cm * median leaf area (mm2 / 100 = cm2) / pi*2^2.
 # Approximate scaling/centering convention, not observed local density.
+
 competition_reference_leaf_area_density = 2.7162497594967397
-# Exploratory g root necromass / cm2 reference; replace with empirical estimate if available.
-necromass_reference_g_cm2 = 1.0
+
+# Reference root necromass areal density based on Alaskan tussock harvests.
+# Curasi et al. (2023), doi:10.1111/nph.18751
+necromass_reference_g_cm2 = 1.5
+
 demographic_model = local_feedback_v2
 competition_survival_form = none
 competition_reproduction_form = none
@@ -111,14 +115,14 @@ alive_overflow_threshold = 1000
 overgrown_radius_threshold = 2.5
 hard_fail_on_overflow = false
 require_survive_to_end_for_fit = false
-diameter_sd_weight = 1.0
+diameter_sd_weight = 0.0
 extinct_frac_weight = 5.0
 early_extinction_weight = 5.0
 overflow_frac_weight = 5.0
 tiller_count_diameter_weight = 1.0
-# One-sided qualitative spatial constraints; 0 disables each term.
-spatial_reproduction_weight = 2.0
-spatial_mortality_weight = 2.0
+# One-sided qualitative spatial constraints
+spatial_reproduction_weight = 0.0
+spatial_mortality_weight = 0.0
 
 [Plotting]
 # 0 disables optimization frames and fitting GIF; positive N plots every N evaluations.
