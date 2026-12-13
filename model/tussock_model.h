@@ -14,20 +14,33 @@ public:
     // Insights into the tussock growth form with model-data fusion.
     // New Phytologist 239:562-575. doi:10.1111/nph.18751.
     // Data archive: doi:10.5281/zenodo.6896732.
-    // Calculated from 35 matched AK harvests in tussock_allometry.csv and
-    // all_data.xlsx/pluck: unweighted mean and sample CV of live root mass /
-    // green leaf mass (g/g). Not a reported individual-tiller regression.
-    // Model assumptions: proportional individual allocation, independent annual
-    // Gamma variation with the between-tussock CV, complete annual root turnover.
-    static constexpr double ROOT_ALLOCATION_MEAN = 1.5280796134934145;
-    static constexpr double ROOT_ALLOCATION_CV = 0.6312556751047607;
+    // Power-law allocation fitted by nonlinear least squares to per-tiller
+    // means from 35 matched AK harvests (all_data.xlsx/pluck and
+    // tussock_allometry.csv): A=9800*green_leaf_mass/N_alive (mm2),
+    // R=live_root_mass/N_alive (g). This replaces the fixed root:leaf ratio
+    // to allow size-dependent allocation and emergent tussock productivity.
+    // Transfer of tussock-average allometry/residual CV to individual tillers
+    // is a model assumption, NOT measured individual-tiller allometry.
+    // See scripts/fit_root_allocation.py for the reproducible calibration.
+    static constexpr double ROOT_REFERENCE_LEAF_AREA_MM2 = 330.3580097344618;
+    static constexpr double ROOT_REFERENCE_MASS_G = 0.052502677157650342;
+    static constexpr double ROOT_ALLOCATION_EXPONENT = 1.6947739802113035;
+    static constexpr double ROOT_ALLOCATION_CV = 0.65247075246656416;
+    // Gallois et al. (2025), doi:10.1111/gcb.70153; data doi:10.5281/zenodo.15024475.
+    // Default seasonal correction: ratio of mean whole-core root dry mass /
+    // sampled volume at P3 vs P2 in 5 paired Toolik graminoid plots (2022).
+    // Corrects peak-season standing root biomass for late-season accumulation;
+    // not a species-specific measurement of gross production or turnover.
+    // Fixed, externally derived; never optimized against tussock morphology.
+    static constexpr double ROOT_SEASONAL_MULTIPLIER_DEFAULT = 2.4621363636089337;
     static double leafMassG(double leaf_area_mm2) {
         return std::max(0.0, leaf_area_mm2) / (MM2_PER_CM2 * SLA_CM2_PER_G);
     }
     static double sampleRootMassG(double leaf_area_mm2, std::mt19937& rng) {
         const double cv2 = ROOT_ALLOCATION_CV * ROOT_ALLOCATION_CV;
         std::gamma_distribution<double> multiplier(1.0 / cv2, cv2);
-        return ROOT_ALLOCATION_MEAN * leafMassG(leaf_area_mm2) * multiplier(rng);
+        return ROOT_REFERENCE_MASS_G * std::pow(std::max(0.0, leaf_area_mm2) /
+            ROOT_REFERENCE_LEAF_AREA_MM2, ROOT_ALLOCATION_EXPONENT) * multiplier(rng);
     }
     // Pooled positive median of the 2016 and 2017 Leaf Area columns.
     // Radius prior bounds: Curasi et al. (2023), doi:10.1111/nph.18751;

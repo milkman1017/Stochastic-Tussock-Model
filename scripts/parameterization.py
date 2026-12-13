@@ -77,6 +77,7 @@ class MechanismSettings:
     reproduction_cost_form: str
     competition_reference_leaf_area_density: float
     necromass_reference_g_cm2: float
+    root_seasonal_multiplier: float
 
 
 @dataclass
@@ -142,8 +143,8 @@ def read_reproduction_cost_form(config):
 
 def determine_active_params(config: configparser.ConfigParser) -> list[str]:
     mech = config["Mechanisms"]
-    if mech.get("demographic_model") != "local_feedback_v2":
-        raise ValueError("Local driver requires demographic_model = local_feedback_v2")
+    if mech.get("demographic_model") != "local_feedback_v3":
+        raise ValueError("Local driver requires demographic_model = local_feedback_v3")
     def enabled(name):
         return config.getboolean("ParameterActivation", f"optimize_{name}", fallback=True)
     active = ["leaf_offset"] if enabled("leaf_offset") else []
@@ -302,10 +303,14 @@ def load_combined_config(config_path: str, cli_sites=None):
         reproduction_cost_form=read_reproduction_cost_form(config),
         competition_reference_leaf_area_density=config.getfloat("Mechanisms", "competition_reference_leaf_area_density", fallback=11*(310.3036469/100)/(4*math.pi)),
         necromass_reference_g_cm2=config.getfloat("Mechanisms", "necromass_reference_g_cm2", fallback=1.0),
+        # Fixed Gallois seasonal correction, not part of active_params.
+        root_seasonal_multiplier=config.getfloat("Mechanisms", "root_seasonal_multiplier"),
     )
     for v in (mechanisms.competition_reference_leaf_area_density, mechanisms.necromass_reference_g_cm2):
         if not math.isfinite(v) or v <= 0:
             raise ValueError("Reference densities must be positive and finite")
+    if not math.isfinite(mechanisms.root_seasonal_multiplier) or mechanisms.root_seasonal_multiplier <= 0:
+        raise ValueError("root_seasonal_multiplier must be finite and positive")
     resampling = ResamplingSettings(
         n_sets=config.getint("Resampling", "n_sets", fallback=1),
         train_percent=config.getfloat("Resampling", "train_percent", fallback=100.0),
@@ -314,7 +319,7 @@ def load_combined_config(config_path: str, cli_sites=None):
     )
     if resampling.random_seed == -1:
         resampling.random_seed = None
-    for key in ("competition_reference_leaf_area_density", "necromass_reference_g_cm2"):
+    for key in ("competition_reference_leaf_area_density", "necromass_reference_g_cm2", "root_seasonal_multiplier"):
         config.set("Mechanisms", key, str(getattr(mechanisms,key)))
     active_params = determine_active_params(config)
     param_constraints = read_parameter_constraints(config)

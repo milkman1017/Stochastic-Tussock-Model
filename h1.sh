@@ -94,14 +94,15 @@ beta_necromass_reproduction = -8,8
 # Local feedbacks are exploratory hypotheses, not fitted relationships from these papers.
 # Competition reference = 11 neighbors at 2 cm * median leaf area (mm2 / 100 = cm2) / pi*2^2.
 # Approximate scaling/centering convention, not observed local density.
-
 competition_reference_leaf_area_density = 2.7162497594967397
-
-# Reference root necromass areal density based on Alaskan tussock harvests.
-# Curasi et al. (2023), doi:10.1111/nph.18751
+# Reference areal root necromass density (g/cm2), rounded from Alaskan harvests.
 necromass_reference_g_cm2 = 1.5
-
-demographic_model = local_feedback_v2
+# Gallois et al. (2025), doi:10.1111/gcb.70153; data doi:10.5281/zenodo.15024475.
+# Fixed ratio of mean P3 to P2 root dry mass per soil volume (5 paired Toolik
+# graminoid plots). Seasonal production proxy, not a measured turnover rate.
+# No new optimized parameter. Change only in a separate sensitivity sweep.
+root_seasonal_multiplier = 2.4621363636089337
+demographic_model = local_feedback_v3
 competition_survival_form = none
 competition_reproduction_form = none
 necromass_survival_form = none
@@ -120,9 +121,9 @@ extinct_frac_weight = 5.0
 early_extinction_weight = 5.0
 overflow_frac_weight = 5.0
 tiller_count_diameter_weight = 1.0
-# One-sided qualitative spatial constraints
-spatial_reproduction_weight = 0.0
-spatial_mortality_weight = 0.0
+# One-sided qualitative spatial constraints; 0 disables each term.
+spatial_reproduction_weight = 1.0
+spatial_mortality_weight = 1.0
 
 [Plotting]
 # 0 disables optimization frames and fitting GIF; positive N plots every N evaluations.
@@ -144,13 +145,28 @@ for cs,cr,ms,mr,rc in itertools.product(forms,forms,forms,forms,costs):
     files[name] = text
     manifest.append([name,cs,cr,ms,mr,rc,4,48,123,changes['output_dir']])
 assert len(files)==1024 and sum(r[6] for r in manifest)==4096
+# Manifest mirrors execution priority: null, then 5, 4, 3, 2, 1 active processes.
+def manifest_priority(row):
+    active = sum(v != 'none' for v in row[1:6])
+    return (0 if active == 0 else 6-active, row[0])
+manifest.sort(key=manifest_priority)
 dest.mkdir(parents=True,exist_ok=True)
 extras = {p.stem for p in dest.glob('*.ini')} - files.keys()
 if extras: raise SystemExit(f'Unexpected configs: {sorted(extras)[:10]}')
 for name,text in files.items():
     path=dest/f'{name}.ini'
-    if path.exists() and path.read_text()!=text: raise SystemExit(f'Existing config differs: {path}. Move old config directory aside.')
-for name,text in files.items(): (dest/f'{name}.ini').write_text(text)
+    if path.exists():
+        # Permit comment/whitespace differences from local edits, but never
+        # silently replace a config with different parameter values.
+        current = configparser.ConfigParser(interpolation=None)
+        wanted = configparser.ConfigParser(interpolation=None)
+        current.read_string(path.read_text())
+        wanted.read_string(text)
+        if current != wanted:
+            raise SystemExit(f'Existing config values differ: {path}. Reconcile the launcher template with the existing sweep; no configs overwritten.')
+for name,text in files.items():
+    path = dest/f'{name}.ini'
+    if not path.exists(): path.write_text(text)
 with (dest/'manifest.csv').open('w',newline='') as f:
     w=csv.writer(f);w.writerow(['question','competition_survival','competition_reproduction','necromass_survival','necromass_reproduction','reproduction_cost','n_sets','nsims','random_seed','output_dir']);w.writerows(manifest)
 print(f'Generated {len(files):,} local-feedback architectures and {sum(r[6] for r in manifest):,} fitted sets')
@@ -235,6 +251,7 @@ echo "Batch: $CHUNK_SETS sets; disk cutoff: ${MAX_DISK_PCT}%; fit logs: $LOG_DIR
 # Python supervises the process group and checks both disk space and archive commits.
 "$PYTHON_BIN" - "$ROOT" "$FULL_CONFIGS" "$ARCHIVE" "$JOBS" "$CHUNK_SETS" "$MAX_DISK_PCT" "$PLOT_EVERY" "$MAX_BATCHES" "${ANALYSIS_CMD[@]}" <<'PY_BATCH'
 import csv
+import configparser
 import json
 import os
 import shutil
@@ -248,9 +265,22 @@ root, configs, archive = map(Path, sys.argv[1:4])
 jobs, chunk_sets, cutoff, plot_every, max_batches = map(int, sys.argv[4:9])
 analysis = sys.argv[9:]
 hdir = root / 'h1'
+def active_count(p):
+    # Cost names may contain an underscore (age_dependent); index 9 is
+    # still its first token and is sufficient to distinguish it from none.
+    return sum(p.stem.split('_')[i] != 'none' for i in (1,3,5,7,9))
+
 def complexity(p):
-    return (sum(p.stem.split('_')[i] != 'none' for i in (1,3,5,7,9)),p.stem)
-# Cost names may contain underscore, but the five leading values are stable.
+    active = active_count(p)
+    return (0 if active == 0 else 6-active, p.stem)
+
+def prioritized_batches(remaining, batch_size):
+    # Complete each tier before starting the next, including the null.
+    for active in (0,5,4,3,2,1):
+        tier = [p for p in remaining if active_count(p) == active]
+        for i in range(0,len(tier),batch_size):
+            yield tier[i:i+batch_size]
+
 paths = sorted(configs.glob('*.ini'), key=complexity)
 expected = {p.stem for p in paths}
 if len(paths) != 1024:
@@ -294,6 +324,16 @@ def committed():
     if any(n != 4 for n in counts.values()):
         raise RuntimeError('Archive contains an incomplete architecture; inspect archive_manifest.csv')
     return set(counts)
+
+def validate_existing_versions():
+    for snapshot in hdir.glob('*/resampled_fits*/*/set_*/config_snapshot.ini'):
+        old = configparser.ConfigParser(interpolation=None)
+        new = configparser.ConfigParser(interpolation=None)
+        old.read(snapshot)
+        new.read(configs / (snapshot.relative_to(hdir).parts[0] + '.ini'))
+        for key in ('demographic_model', 'root_seasonal_multiplier'):
+            if old.get('Mechanisms',key,fallback=None) != new.get('Mechanisms',key,fallback=None):
+                raise RuntimeError(f'Incompatible existing run: {snapshot}. Move old h1 and archive aside before continuing.')
 
 def collect(plots=False):
     cmd = analysis + ['--flush', '--delete-raw']
@@ -349,6 +389,7 @@ def fit_batch(batch):
 unknown = existing() - expected
 if unknown:
     raise SystemExit(f'Unexpected local-feedback directories: {sorted(unknown)[:10]}. Move aside before starting.')
+validate_existing_versions()
 done = collect() if existing() or (archive/'archive_manifest.csv').exists() or (archive/'.pending.json').exists() else set()
 blocked = existing() - done
 if blocked:
@@ -356,9 +397,10 @@ if blocked:
 remaining = [p for p in paths if p.stem not in done]
 batch_size = chunk_sets//4
 print(f'Resuming with {len(done)} committed architectures; {len(remaining)} remaining.', flush=True)
-for number, i in enumerate(range(0,len(remaining),batch_size),1):
-    batch = remaining[i:i+batch_size]
-    print(f'Batch {number}: {len(batch)} architectures, {len(batch)*4} sets; {usage()[0]:.1f}% disk used.', flush=True)
+counts = Counter(active_count(p) for p in remaining)
+print('Remaining by priority: ' + ', '.join(f'{n} active: {counts[n]}' for n in (0,5,4,3,2,1)), flush=True)
+for number, batch in enumerate(prioritized_batches(remaining,batch_size),1):
+    print(f'Batch {number}: {active_count(batch[0])} active processes; {len(batch)} architectures, {len(batch)*4} sets; {usage()[0]:.1f}% disk used.', flush=True)
     rc = fit_batch(batch)
     # Even after a fit failure or disk cutoff, salvage only complete architectures.
     done = collect(plots=bool(plot_every and number%plot_every==0))

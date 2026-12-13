@@ -248,12 +248,13 @@ struct MechanismConfig {
     double competition_reference = 11.0 * (Tiller::FOOTPRINT_REFERENCE_LEAF_AREA_MM2 / Tiller::MM2_PER_CM2) / (4.0 * 3.14159265358979323846);
     // Exploratory reference, g root necromass per cm2, not empirical calibration.
     double necromass_reference = 1.0;
+    double root_seasonal_multiplier = Tiller::ROOT_SEASONAL_MULTIPLIER_DEFAULT;
     std::string reproduction_cost_form = "none";
 };
 
 // Footprint connectivity is measured in XY, not by parentage or root mass.
-// Fixed 0.01 cm (0.1 mm) gap tolerance; not a fitted demographic parameter.
-static constexpr double CONNECTED_GAP_CM = 0.01;
+// Fixed 0.10 cm (1 mm) gap tolerance; user-selected geometry convention, not fitted.
+static constexpr double CONNECTED_GAP_CM = 0.10;
 struct ConnectedGeometry {
     double diameter = 0.0;
     double diameter_all = 0.0;
@@ -1467,8 +1468,8 @@ static inline double reproduction_probability(const Tiller& t, const ModelParams
 }
 static MechanismConfig read_mechanisms(const std::string& path) {
     MechanismConfig cfg;
-    if (ini_get(path,"Mechanisms","demographic_model", "") != "local_feedback_v2")
-        throw std::runtime_error("Local binary requires demographic_model = local_feedback_v2");
+    if (ini_get(path,"Mechanisms","demographic_model", "") != "local_feedback_v3")
+        throw std::runtime_error("Local binary requires demographic_model = local_feedback_v3");
     cfg.competition_survival_form=parse_local_form(ini_get(path,"Mechanisms","competition_survival_form","none"));
     cfg.competition_reproduction_form=parse_local_form(ini_get(path,"Mechanisms","competition_reproduction_form","none"));
     cfg.necromass_survival_form=parse_local_form(ini_get(path,"Mechanisms","necromass_survival_form","none"));
@@ -1477,6 +1478,11 @@ static MechanismConfig read_mechanisms(const std::string& path) {
     cfg.necromass_reference=std::stod(ini_get(path,"Mechanisms","necromass_reference_g_cm2","1.0"));
     for (double v : {cfg.competition_reference,cfg.necromass_reference})
         if (!std::isfinite(v) || v <= 0.0) throw std::runtime_error("Reference densities must be finite and positive");
+    // Fixed externally estimated seasonal multiplier; kept configurable for
+    // later sensitivity analysis, never a demographic optimizer coordinate.
+    cfg.root_seasonal_multiplier=std::stod(ini_get(path,"Mechanisms","root_seasonal_multiplier","nan"));
+    if (!std::isfinite(cfg.root_seasonal_multiplier) || cfg.root_seasonal_multiplier <= 0.0)
+        throw std::runtime_error("root_seasonal_multiplier must be finite and positive");
     cfg.reproduction_cost_form=ini_get(path,"Mechanisms","reproduction_cost_form","none");
     if (cfg.reproduction_cost_form != "none" && cfg.reproduction_cost_form != "immediate" &&
         cfg.reproduction_cost_form != "cumulative" && cfg.reproduction_cost_form != "age_dependent")
@@ -1685,7 +1691,16 @@ void simulate(const int max_sim_time,
         const bool need_comp = cfg.competition_survival_form != LocalForm::none || cfg.competition_reproduction_form != LocalForm::none;
         double annual_root_input=0.0;
         for(const auto& t:previous_step) if(t.getStatus()) {
-            const double m=t.getLiveRootMass(); annual_root_input+=m;
+            // Curasi et al. (2023), doi:10.1111/nph.18751: peak-season
+            // standing live root biomass is not the entire seasonal input.
+            // Gallois et al. (2025), doi:10.1111/gcb.70153; data
+            // doi:10.5281/zenodo.15024475: P3/P2 whole-core density ratio
+            // proxies late-season production in Toolik graminoid communities.
+            // Deposit corrected annual production from the previous cohort;
+            // keep the reported standing live root biomass unscaled. No change
+            // to decay, spatial deposition, or demographic response functions.
+            const double m=cfg.root_seasonal_multiplier*t.getLiveRootMass();
+            annual_root_input+=m;
             if(maintain_grid) necro_grid.deposit(t.getX(),t.getY(),t.getRadius(),m);
         }
         root_mass=root_mass*root_decay+annual_root_input;
